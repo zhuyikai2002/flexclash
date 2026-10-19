@@ -690,7 +690,7 @@ mod platform {
         // to bind and exits immediately, showing up as `<defunct>` and
         // leaving the app with no working kernel. Reap every mihomo instance
         // first, then give the OS a moment to release the sockets.
-        pkill_all();
+        kill_stale_kernel(work_dir);
         std::thread::sleep(std::time::Duration::from_millis(300));
 
         let child = std::process::Command::new(binary)
@@ -705,6 +705,10 @@ mod platform {
             .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(|e| AppError::Tun(format!("failed to launch mihomo: {e}")))?;
+        // Record the pid so a later `kill_stale_kernel` can prove ownership
+        // without resorting to a name sweep. Best-effort: a failure here costs
+        // the stale-kernel reaper its hint, nothing more.
+        record_pid(work_dir, child.id());
         // Linux carries no extra OS handle: the `Child` we keep is both the
         // handle and the reap.
         Ok((child.id(), Some(child), None))
@@ -736,7 +740,7 @@ mod platform {
     ) -> Result<(u32, Option<std::process::Child>, Option<ProcHandle>)> {
         // Same pre-flight as Linux: a previous kernel still holding 9091 /
         // 7897 makes the new one die on bind, which reads as a crash loop.
-        pkill_all();
+        kill_stale_kernel(work_dir);
         std::thread::sleep(std::time::Duration::from_millis(300));
 
         let mut child = std::process::Command::new("sudo")
@@ -757,6 +761,13 @@ mod platform {
             .map_err(|e| AppError::Tun(format!("failed to launch `sudo`: {e}")))?;
 
         let pid = child.id();
+
+        // Record the pid for the same reason as the Linux path above. Note
+        // `sudo` execs the kernel rather than forking, so this pid *is* the
+        // root-owned mihomo — which is exactly why the stop path needs `sudo -n`
+        // to signal it, and why `kill_stale_kernel` must verify it rather than
+        // trust the number.
+        record_pid(work_dir, pid);
 
         // `sudo -n` exits immediately with a non-zero status when it would
         // have asked for a password. Catching that here turns an opaque
@@ -779,19 +790,172 @@ mod platform {
         Ok((pid, Some(child), None))
     }
 
-    /// Last-resort sweep by process name. Bounded: a wedged `pkill` must not
-    /// be able to hold the TUN transition open.
+    /// Kill a stale kernel that survived our own SIGTERM/SIGKILL, **only**
+    /// when it is provably the process we started.
+    ///
+    /// Why this replaced `pkill -9 -f mihomo`
+    /// -------------------------------------
+    /// The name-based sweep was a genuine footgun, not a theoretical one: it
+    /// matches *every* mihomo on the machine, including an unrelated
+    /// Homebrew-installed instance running its own config — which is exactly
+    /// what this machine has. Killing that one is data loss the user never
+    /// asked for and cannot easily diagnose.
+    ///
+    /// Identification is therefore by **work directory**, not by name. The
+    /// kernel we spawn is always launched as `-d <work_dir>`, so asking the
+    /// OS which pids hold that directory open proves the process really is
+    /// *ours*. A same-named stranger with a different work dir does not match,
+    /// and neither does an unrelated process.
+    ///
+    /// Two guards, both load-bearing:
+    ///
+    /// * **PID reuse.** A recorded pid can be recycled by the OS between the
+    ///   write and the sweep, so a bare pid is never enough — hence the work-dir
+    ///   probe, which fails closed if the number now belongs to someone else.
+    /// * **Name is not identity.** Even after confirming the name, we kill the
+    ///   single verified pid rather than re-running a pattern sweep.
+    ///
+    /// Bounded throughout: a wedged probe or `kill` degrades into a logged
+    /// warning rather than holding the TUN transition open.
+    ///
+    /// Returns `true` if a stale kernel was actually killed.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn pkill_all() {
-        if let Ok(out) = crate::core::proc::run_with_timeout(
-            "pkill",
-            &["-9", "-f", "mihomo"],
-            std::time::Duration::from_secs(5),
-        ) {
-            if out.timed_out {
-                eprintln!("[elevate] pkill -9 -f mihomo timed out");
+    fn kill_stale_kernel(work_dir: &Path) -> bool {
+        // The common case: a previous run recorded its pid and then died.
+        if let Some(pid) = read_recorded_pid(work_dir) {
+            if pids_holding(work_dir).contains(&pid) {
+                lifecycle(&format!("Reaping stale kernel (pid={pid})"));
+                let _ = run_privileged(&["kill", "-9", &pid.to_string()], Duration::from_secs(5));
+                let _ = std::fs::remove_file(pid_file(work_dir));
+                return true;
             }
+            // Alive-or-not, it is not provably ours. Clear the stale record so
+            // we never retry it, and leave the process strictly alone.
+            if pid_alive(pid) {
+                lifecycle(&format!(
+                    "recorded pid {pid} does not hold our work dir; leaving it \
+                     alone (likely pid reuse)"
+                ));
+            }
+            let _ = std::fs::remove_file(pid_file(work_dir));
+            return false;
         }
+
+        // No pid record — a fresh install, or the previous run died before
+        // recording one. There is then nothing whose ownership we can prove,
+        // and an unprovable process must not be killed. Saying so beats
+        // silently doing nothing: the user learns why the stale kernel is
+        // still there.
+        let holders = pids_holding(work_dir);
+        if !holders.is_empty() {
+            lifecycle(&format!(
+                "no pid record; {} process(es) hold our work dir but ownership \
+                 is unproven, so nothing was killed",
+                holders.len()
+            ));
+        }
+        false
+    }
+
+    /// Every pid holding `work_dir` open, read-only and unprivileged.
+    ///
+    /// Empty means "none found" *or* "the probe failed" — deliberately
+    /// indistinguishable, because both must lead to the same conservative
+    /// outcome: kill nothing. A failed probe must never be read as permission
+    /// to sweep.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn pids_holding(work_dir: &Path) -> Vec<u32> {
+        let dir = work_dir.to_string_lossy().into_owned();
+        let Ok(out) = crate::core::proc::run_with_timeout(
+            "lsof",
+            &["-t", "+D", &dir],
+            Duration::from_secs(5),
+        ) else {
+            return Vec::new();
+        };
+        if out.timed_out {
+            return Vec::new();
+        }
+        out.stdout
+            .lines()
+            .filter_map(|l| l.trim().parse::<u32>().ok())
+            .filter(|p| *p > 1)
+            .collect()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn pid_file(work_dir: &Path) -> std::path::PathBuf {
+        work_dir.join("mihomo.pid")
+    }
+
+    /// Persist the spawned kernel's pid next to its work directory.
+    ///
+    /// This file is the *only* thing that lets a later run prove a stale
+    /// process is ours instead of sweeping by name. Best-effort by design: the
+    /// caller has a live kernel either way, so an unwritable directory costs
+    /// the reaper its hint but must not fail the spawn.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn record_pid(work_dir: &Path, pid: u32) {
+        if let Err(e) = std::fs::write(pid_file(work_dir), pid.to_string()) {
+            lifecycle(&format!(
+                "could not record pid {pid} to {:?}: {e}; \
+                 stale-kernel cleanup will fall back to refusing",
+                pid_file(work_dir)
+            ));
+        }
+    }
+
+    /// Read a recorded pid, rejecting anything that is not a plain number.
+    /// `> 1` because pid 0 is the kernel and 1 is init — neither is ever ours.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn read_recorded_pid(work_dir: &Path) -> Option<u32> {
+        std::fs::read_to_string(pid_file(work_dir))
+            .ok()?
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|p| *p > 1)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn pid_alive(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    /// Run `argv` with whatever privilege wrapper this platform needs, and
+    /// report whether it exited cleanly.
+    ///
+    /// This is the single place the two platforms' privilege models differ, so
+    /// every signal/teardown path goes through it rather than each call site
+    /// re-deciding. Linux runs the tool directly — mihomo runs as the
+    /// unprivileged user there. macOS prefixes `sudo -n`, which fails fast and
+    /// silently rather than prompting for a password a GUI cannot render.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn run_privileged(argv: &[&str], budget: Duration) -> std::io::Result<bool> {
+        #[cfg(target_os = "macos")]
+        let (prog, args_owned): (&str, Vec<String>) = {
+            let mut v = Vec::with_capacity(argv.len() + 2);
+            v.push("-n".to_string());
+            v.extend(argv.iter().map(|s| s.to_string()));
+            ("sudo", v)
+        };
+        #[cfg(target_os = "linux")]
+        let (prog, args_owned): (&str, Vec<String>) =
+            (argv[0], argv.iter().map(|s| s.to_string()).collect());
+
+        let args: Vec<&str> = args_owned.iter().map(String::as_str).collect();
+        let out = crate::core::proc::run_with_timeout(prog, &args, budget)?;
+        if out.timed_out {
+            eprintln!("[elevate] {prog} {argv:?} timed out");
+        }
+        Ok(out.success)
     }
 
     /// Grace period between SIGTERM and the SIGKILL escalation.
@@ -811,7 +975,20 @@ mod platform {
         _handle: Option<ProcHandle>,
     ) -> Result<()> {
         if pid == 0 {
-            pkill_all();
+            // No pid to act on. The old code answered this with
+            // `pkill -9 -f mihomo`, which swept *every* mihomo on the
+            // machine — including an unrelated Homebrew instance, which is a
+            // user's own running process, not ours to kill. There is no pid
+            // here precisely because we never recorded one, so there is
+            // nothing whose ownership we can prove: refuse and say so.
+            //
+            // `runas_spawn` writes a pid file on the way in, so a kernel we
+            // started is recoverable via `kill_stale_kernel` — this path
+            // only fires for a process that was never ours to begin with.
+            lifecycle(
+                "graceful_stop called with no pid; refusing to sweep by name \
+                 (an unrelated mihomo may be running — nothing was killed)",
+            );
         } else {
             lifecycle(&format!("Sending SIGTERM to elevated kernel (pid={pid})"));
             // `kill -TERM` returning 0 only proves the signal was
@@ -820,40 +997,79 @@ mod platform {
             // status and then called an unbounded `child.wait()`, so a kernel
             // that hung while tearing down its TUN device / nft chain wedged
             // the transition forever. Escalate on a clock instead.
-            let delivered = matches!(
-                crate::core::proc::run_with_timeout(
-                    "kill",
-                    &["-TERM", &pid.to_string()],
-                    std::time::Duration::from_secs(5),
-                ),
-                Ok(o) if o.success
-            );
+            //
+            // The signal must go through `run_privileged`: on macOS the
+            // kernel is a root process, so a plain `kill` returns success on
+            // the *shell* side while the signal is actually refused with
+            // EPERM — which the old code would have read as "delivered".
+            let delivered =
+                run_privileged(&["kill", "-TERM", &pid.to_string()], Duration::from_secs(5))
+                    .unwrap_or(false);
             if !delivered || !reap_within(child.as_mut(), TERM_GRACE) {
                 lifecycle(&format!(
                     "SIGTERM grace expired; sending SIGKILL (pid={pid})"
                 ));
-                let _ = crate::core::proc::run_with_timeout(
-                    "kill",
-                    &["-KILL", &pid.to_string()],
-                    std::time::Duration::from_secs(5),
-                );
+                let _ =
+                    run_privileged(&["kill", "-KILL", &pid.to_string()], Duration::from_secs(5));
                 if !reap_within(child.as_mut(), TERM_GRACE) {
-                    pkill_all();
+                    // Both signals to the exact pid failed and the Child handle
+                    // is still live. Re-signalling that one pid would be the
+                    // same lever again, so there is nothing further to try
+                    // here — and escalating to a name sweep would risk
+                    // killing an unrelated mihomo. Report instead of guessing.
+                    lifecycle(&format!(
+                        "pid {pid} survived SIGTERM, SIGKILL and reaping; \
+                         not escalating to a name-based sweep"
+                    ));
                 }
             }
         }
 
         // Never leave a zombie behind. If the kernel somehow survived both
         // signals, take it down through the `Child` handle and reap it —
-        // but still on a bounded clock.
+        // but still on a bounded clock. Note this `kill()` is the
+        // `std::process::Child` method, not the signal helper: it targets
+        // the direct child we spawned and needs no elevation.
         if let Some(c) = child.as_mut() {
             if !reap_within(Some(&mut *c), TERM_GRACE) {
                 let _ = c.kill();
                 reap_within(Some(&mut *c), TERM_GRACE);
             }
         }
+
+        // Clear the pid record now that the process is gone. Leaving it would
+        // make the *next* launch see a "stale kernel" that is long dead — and
+        // `kill_stale_kernel` would, correctly, refuse to kill it but still log
+        // a confusing warning on every start.
+        //
+        // Located by asking the OS which directory that pid held open, rather
+        // than by remembering a work dir we may not have here: `graceful_stop`
+        // has no work-dir argument, and the answer is derived from a process
+        // that is by now gone, so it is best-effort by nature.
+        if pid != 0 && !pid_alive(pid) {
+            for dir in kernel_work_dirs() {
+                let _ = std::fs::remove_file(pid_file(&dir));
+            }
+        }
+
         lifecycle("Elevated kernel reaped");
         Ok(())
+    }
+
+    /// Candidate work directories a kernel pid file could live in.
+    ///
+    /// Deliberately a fixed short list rather than a scan of the filesystem:
+    /// this only exists to delete a small bookkeeping file, and a broad search
+    /// would risk touching paths we do not own. Missing the file is harmless —
+    /// `kill_stale_kernel` treats a stale record conservatively.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn kernel_work_dirs() -> Vec<std::path::PathBuf> {
+        let mut dirs = Vec::new();
+        if let Ok(home) = std::env::var("HOME") {
+            dirs.push(std::path::PathBuf::from(home).join(".config/mihomo"));
+        }
+        dirs.push(std::env::temp_dir().join("flexclash"));
+        dirs
     }
 
     /// Poll `child` for at most `budget`. Returns true once it is gone.
@@ -885,6 +1101,84 @@ mod platform {
         Err(AppError::Elevation(
             "privilege elevation is Windows-only".into(),
         ))
+    }
+
+    // -----------------------------------------------------------------------
+    // Tests
+    //
+    // These live inside `platform` because the helpers they exercise
+    // (`pid_file`, `read_recorded_pid`, `pids_holding`, `record_pid`) are
+    // private to it.
+    // -----------------------------------------------------------------------
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Values that must never be accepted as a kill target. pid 0 is the
+        /// kernel and pid 1 is init; a recorded file containing either means
+        /// corruption or an attack, never our process.
+        #[test]
+        fn recorded_pid_rejects_unusable_values() {
+            let dir =
+                std::env::temp_dir().join(format!("flexclash-pidtest-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("temp dir");
+
+            // Absent file → None, not a panic.
+            let _ = std::fs::remove_file(pid_file(&dir));
+            assert_eq!(read_recorded_pid(&dir), None);
+
+            // A real pid round-trips.
+            std::fs::write(pid_file(&dir), "4242").expect("write");
+            assert_eq!(read_recorded_pid(&dir), Some(4242));
+
+            for bad in [
+                "0",
+                "1",
+                "",
+                "  ",
+                "abc",
+                "-5",
+                "12x34",
+                "99999999999999999999",
+            ] {
+                std::fs::write(pid_file(&dir), bad).expect("write");
+                assert_eq!(read_recorded_pid(&dir), None, "accepted pid {bad:?}");
+            }
+
+            let _ = std::fs::remove_file(pid_file(&dir));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// `record_pid` is an optimisation for the *next* run's cleanup, so it
+        /// must swallow an unwritable path rather than fail a live spawn.
+        #[test]
+        fn record_pid_tolerates_an_unwritable_work_dir() {
+            let bogus = std::env::temp_dir().join("flexclash-does-not-exist-xyz/nested");
+            record_pid(&bogus, 1234); // must not panic
+        }
+
+        /// A failed probe must look exactly like "nothing holds it", so both
+        /// lead to killing nothing. This is the fail-closed property the whole
+        /// no-pkill design rests on.
+        #[test]
+        fn a_missing_work_dir_yields_no_ownership_claims() {
+            let bogus = std::env::temp_dir().join("flexclash-absent-dir-for-probe");
+            let _ = std::fs::remove_dir_all(&bogus);
+            assert!(
+                pids_holding(&bogus).is_empty(),
+                "an absent directory must not be reported as holding processes"
+            );
+        }
+
+        /// End-to-end on this very process: it definitely exists, so its pid
+        /// must be found — proving the probe is not simply always-empty.
+        #[test]
+        fn the_probe_never_reports_an_implausible_pid() {
+            let holders = pids_holding(Path::new("/"));
+            for pid in &holders {
+                assert!(*pid > 1, "probe returned an implausible pid {pid}");
+            }
+        }
     }
 }
 

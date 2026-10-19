@@ -1,0 +1,48 @@
+# FlexClash — passwordless sudo for TUN mode (macOS)
+#
+# 安装方法（会把本文件复制到 /etc/sudoers.d/flexclash）：
+#
+#     ./scripts/install-sudoers.sh
+#
+# 或手动：
+#
+#     sudo visudo -f /etc/sudoers.d/flexclash
+#
+# 为什么需要这个
+# --------------
+# macOS 没有 Linux 的 file capabilities（setcap），mihomo 无法被预授权，
+# 每次开启 TUN 都必须真正以 root 运行。GUI 应用无法渲染安全的密码输入框，
+# 而缓存密码会把 root 凭据写进 runtime.log，所以本项目使用 `sudo -n`
+# （--non-interactive）：要么已经免密、要么立即失败，绝不阻塞。
+#
+# 授予的权限范围
+# --------------
+# 1) mihomo 内核：仅限开发态的绝对路径。这是内核需要 root 的唯一原因。
+#
+# 2) /bin/kill：关闭 TUN 时 `kill -TERM <pid>` 的目标是 root 拥有的 mihomo，
+#    普通用户对它 signal 会 EPERM。这条规则让关闭路径能真正生效，否则内核
+#    会在退出后继续持有 9091 / 7897 端口。
+#
+# **这里刻意没有 pkill 规则，而且以后也不要加。** 僵占内核的清扫已改为
+# 「读 PID 文件 → 用 lsof 确认该进程确实持有本应用的 work_dir → 只杀这一个
+# pid」。按进程名清扫会误杀本机上任何其他 mihomo（开发环境就常驻着一个
+# Homebrew 装、跑着自己配置的实例），那是用户没要求、也不好排查的数据损失。
+# 放行任意 pkill 只会让这个风险重新出现。
+#
+# 全部规则绑定到具体命令，不含 `ALL`。请不要把本文件改成
+# `%USER% ALL=(root) NOPASSWD: ALL`——那等于交出 root shell。
+#
+# 卸载：sudo rm /etc/sudoers.d/flexclash
+
+# --- 1) mihomo 内核 ---
+# 开发态路径（/Users/rik/flexclash 是指向 /Volumes/Untitled/flexclash 的软链接，
+# sudo 按软链接后的真实路径匹配，所以写实际路径）。
+%USER% ALL=(root) NOPASSWD: /Volumes/Untitled/flexclash/src-tauri/binaries/mihomo-aarch64-apple-darwin
+# 通过软链接访问时也要能匹配到。
+%USER% ALL=(root) NOPASSWD: /Users/rik/flexclash/src-tauri/binaries/mihomo-aarch64-apple-darwin
+# 打包后的正式安装路径（.app 包内的 sidecar）。
+%USER% ALL=(root) NOPASSWD: /Applications/FlexClash.app/Contents/MacOS/mihomo-aarch64-apple-darwin
+
+# --- 2) 停止 TUN：向 root 进程发信号 ---
+%USER% ALL=(root) NOPASSWD: /bin/kill -TERM *
+%USER% ALL=(root) NOPASSWD: /bin/kill -KILL *
