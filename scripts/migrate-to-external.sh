@@ -62,6 +62,14 @@ SUBDIR="${2:-flexclash}"
 
 command -v rsync >/dev/null || die "需要 rsync（macOS 自带，若缺失请先 brew install rsync）"
 
+# macOS 自带的是 openrsync（报告为 "rsync version 2.6.9 compatible"），
+# 它不支持 rsync 3.x 才有的 --info=progress2。只探测"存在"会漏掉这个差异，
+# 于是脚本在真正的第一份数据拷贝之前就死掉 —— 这里必须探测版本能力。
+RSYNC_HAS_INFO_PROGRESS=0
+if rsync --help 2>&1 | grep -q -- '--info'; then
+  RSYNC_HAS_INFO_PROGRESS=1
+fi
+
 DEST="$MOUNT/$SUBDIR"
 
 # --- 空间校验 ---------------------------------------------------------------
@@ -75,8 +83,8 @@ AVAIL_BYTES=$(df -k "$MOUNT" | awk 'NR==2 {print $4}')
 # 留 2G 余量：target/ 在首次编译时还会继续膨胀。
 NEED_K=$(( SRC_BYTES + 2 * 1024 * 1024 ))
 
-info "源: $SRC ($SRC_HUMAN)"
-info "目标: $DEST"
+info "源: ${SRC}（${SRC_HUMAN}）"
+info "目标: ${DEST}"
 info "目标可用: $(( AVAIL_BYTES / 1024 / 1024 ))G / 需要（含 2G 余量）: $(( NEED_K / 1024 / 1024 ))G"
 
 if [[ "$AVAIL_BYTES" -lt "$NEED_K" ]]; then
@@ -108,8 +116,17 @@ mkdir -p "$DEST"
 # tar 流式搬运：单一文件系统内更快，跨卷时也能完整保留符号链接与权限。
 # 不过项目里有大量小文件（node_modules / target），rsync + --remove-source-files
 # 更容易观察进度，也能在中断后安全续跑。
-info "开始复制（约 $SRC_HUMAN，视外置盘速度可能需要几分钟）…"
-rsync -aH --info=progress2 --remove-source-files "$SRC/" "$DEST/"
+info "开始复制（约 ${SRC_HUMAN}，视外置盘速度可能需要几分钟）…"
+
+# -aH 保留权限与符号链接；--remove-source-files 让每个源文件在拷完后即删，
+# 于是中断可以安全重跑，而不会留下"两边都有、状态不明"的中间态。
+if [[ "$RSYNC_HAS_INFO_PROGRESS" == "1" ]]; then
+  rsync -aH --info=progress2 --remove-source-files "$SRC/" "$DEST/"
+else
+  # openrsync 路径：--stats 提供等价的总量信息。
+  warn "系统 rsync 不支持 --info=progress2（openrsync），改用 --stats"
+  rsync -aH --stats --remove-source-files "$SRC/" "$DEST/"
+fi
 
 info "复制完成，校验 git 历史…"
 [[ -d "$DEST/.git" ]] || die "目标缺少 .git，迁移失败（源已保留）"
@@ -124,7 +141,7 @@ CNT_AFTER=$(git -C "$DEST" rev-list --count HEAD 2>/dev/null || echo "<无法读
 info "git fsck…"
 git -C "$DEST" fsck --no-progress 2>&1 | head -5 || warn "fsck 有告警，请人工确认"
 
-ok "git 历史完整: $CNT_AFTER 个提交，HEAD ${HEAD_AFTER:0:8}"
+ok "git 历史完整: ${CNT_AFTER} 个提交，HEAD ${HEAD_AFTER:0:8}"
 
 # --- 换软链接 ---------------------------------------------------------------
 
@@ -133,7 +150,7 @@ mv "$SRC" "${SRC}.migrating-backup"
 ln -s "$DEST" "$SRC"
 
 [[ -d "$SRC/src-tauri" ]] || die "符号链接失效，请检查：${SRC}.migrating-backup 仍完好"
-ok "软链接已建立: $SRC -> $DEST"
+ok "软链接已建立: ${SRC} -> ${DEST}"
 
 # --- 收尾 -------------------------------------------------------------------
 
