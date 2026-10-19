@@ -62,7 +62,7 @@
         "installerHooks": "installer.nsh"
       }
     },
-    "macos": {
+    "macOS": {
       "minimumSystemVersion": "26.0",
       "dmg": {
         "appPosition": { "x": 180, "y": 170 },
