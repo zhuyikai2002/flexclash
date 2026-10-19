@@ -497,7 +497,7 @@ pub fn rename_profile<R: Runtime>(
 /// `open_profile_in_editor` — Hand the on-disk yaml to whatever the
 /// user has registered for `.yaml` (Notepad, VS Code, etc.).  We use
 /// `ShellExecuteW` with the `edit` verb when the association supports
-/// it, falling back to the `open` verb.  No-op stub on non-Windows.
+/// it, falling back to the `open` verb.
 #[tauri::command]
 #[specta::specta]
 pub fn open_profile_in_editor<R: Runtime>(app: AppHandle<R>, id: String) -> CmdResult<()> {
@@ -509,16 +509,16 @@ pub fn open_profile_in_editor<R: Runtime>(app: AppHandle<R>, id: String) -> CmdR
             path.display()
         )));
     }
-    let _ = app; // unused on Windows
     open_path_external(&path, true)?;
     Ok(())
 }
 
-/// `reveal_profile_file` — Open the profile's containing folder in
-/// Explorer with the file already selected. Implemented via the
-/// Win32 `SHOpenFolderAndSelectItems` shell API, which is exactly
-/// what `explorer.exe /select,"path"` does under the hood.  Stub on
-/// non-Windows: prints the parent dir to stderr.
+/// `reveal_profile_file` — Open the profile's containing folder in the
+/// system file manager with the file already selected.  Windows uses the
+/// Win32 `SHOpenFolderAndSelectItems` shell API, which is exactly what
+/// `explorer.exe /select,"path"` does under the hood; macOS uses
+/// `open -R` and Linux falls back to opening the parent directory
+/// (`xdg-open` has no selection concept).
 #[tauri::command]
 #[specta::specta]
 pub fn reveal_profile_file<R: Runtime>(app: AppHandle<R>, id: String) -> CmdResult<()> {
@@ -530,7 +530,6 @@ pub fn reveal_profile_file<R: Runtime>(app: AppHandle<R>, id: String) -> CmdResu
             path.display()
         )));
     }
-    let _ = app;
     reveal_in_explorer(&path)?;
     Ok(())
 }
@@ -591,13 +590,79 @@ fn open_path_external(path: &std::path::Path, prefer_edit_verb: bool) -> CmdResu
     Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
+/// macOS / Linux: hand the file to the desktop's default handler.
+///
+/// `prefer_edit_verb` has no portable equivalent here — macOS LaunchServices
+/// has a single "open with default app" verb and Linux desktops route
+/// everything through the XDG MIME database — so the flag is accepted and
+/// ignored rather than silently mapped onto something surprising.
+///
+/// Bounded via [`crate::core::proc::run_with_timeout`], like every other
+/// external call in this crate: a wedged opener must surface as an error,
+/// not freeze the IPC thread the UI is awaiting.
+#[cfg(target_os = "macos")]
 fn open_path_external(path: &std::path::Path, _prefer_edit_verb: bool) -> CmdResult<()> {
-    eprintln!(
-        "[profile] open_path_external stub on non-Windows: {}",
-        path.display()
-    );
+    let Some(arg) = safe_arg(path) else {
+        return Err(AppError::Shell(format!(
+            "refusing to open a path that is not a single existing file: {}",
+            path.display()
+        )));
+    };
+    // `open` exits as soon as LaunchServices has taken the request, so a
+    // short budget is generous; the timeout only guards against a hung
+    // `open` binary.
+    let out = crate::core::proc::run_with_timeout("open", &[&arg], Duration::from_secs(5))
+        .map_err(|e| AppError::Shell(format!("open {}: {e}", path.display())))?;
+    if !out.success {
+        return Err(AppError::Shell(format!(
+            "open {} failed{}: {}",
+            path.display(),
+            if out.timed_out { " (timed out)" } else { "" },
+            out.stderr.trim()
+        )));
+    }
     Ok(())
+}
+
+/// Same contract as the macOS branch, via the XDG MIME database.
+#[cfg(target_os = "linux")]
+fn open_path_external(path: &std::path::Path, _prefer_edit_verb: bool) -> CmdResult<()> {
+    let Some(arg) = safe_arg(path) else {
+        return Err(AppError::Shell(format!(
+            "refusing to open a path that is not a single existing file: {}",
+            path.display()
+        )));
+    };
+    let out = crate::core::proc::run_with_timeout("xdg-open", &[&arg], Duration::from_secs(5))
+        .map_err(|e| AppError::Shell(format!("xdg-open {}: {e}", path.display())))?;
+    if !out.success {
+        return Err(AppError::Shell(format!(
+            "xdg-open {} failed{}: {}",
+            path.display(),
+            if out.timed_out { " (timed out)" } else { "" },
+            out.stderr.trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Build a shell-safe argument, or `None` when the target is not a single
+/// existing file.
+///
+/// Both `open` and `xdg-open` are invoked through `Command` (no shell), so
+/// quoting is not the hazard — *argument injection* is. A path that exists
+/// but is a directory, a dangling symlink, or a relative fragment must never
+/// reach the opener, and neither must anything that could be mistaken for an
+/// option. Canonicalising first also collapses the `..` / symlink forms that
+/// made the old behaviour ambiguous.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn safe_arg(path: &std::path::Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let abs = path.canonicalize().ok()?;
+    Some(abs.to_string_lossy().into_owned())
 }
 
 #[cfg(target_os = "windows")]
@@ -632,11 +697,62 @@ fn reveal_in_explorer(path: &std::path::Path) -> CmdResult<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
+/// macOS: `open -R` opens the enclosing Finder window with the file selected
+/// — the direct counterpart of `explorer.exe /select,` on Windows.
+#[cfg(target_os = "macos")]
 fn reveal_in_explorer(path: &std::path::Path) -> CmdResult<()> {
-    eprintln!(
-        "[profile] reveal_in_explorer stub on non-Windows: {}",
-        path.display()
-    );
+    let Some(arg) = safe_arg(path) else {
+        return Err(AppError::Shell(format!(
+            "cannot reveal a path that is not a single existing file: {}",
+            path.display()
+        )));
+    };
+    let out = crate::core::proc::run_with_timeout("open", &["-R", &arg], Duration::from_secs(5))
+        .map_err(|e| AppError::Shell(format!("open -R {}: {e}", path.display())))?;
+    if !out.success {
+        return Err(AppError::Shell(format!(
+            "open -R {} failed{}: {}",
+            path.display(),
+            if out.timed_out { " (timed out)" } else { "" },
+            out.stderr.trim()
+        )));
+    }
     Ok(())
+}
+
+/// Linux: the freedesktop portal has no "reveal with selection" verb, so the
+/// best available behaviour is opening the parent directory. Saying so in the
+/// error text keeps the UI honest about why the file is not highlighted.
+#[cfg(target_os = "linux")]
+fn reveal_in_explorer(path: &std::path::Path) -> CmdResult<()> {
+    let Some(arg) = safe_arg(path) else {
+        return Err(AppError::Shell(format!(
+            "cannot reveal a path that is not a single existing file: {}",
+            path.display()
+        )));
+    };
+    let parent = std::path::Path::new(&arg)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| arg.clone());
+    let out = crate::core::proc::run_with_timeout("xdg-open", &[&parent], Duration::from_secs(5))
+        .map_err(|e| AppError::Shell(format!("xdg-open {parent}: {e}")))?;
+    if !out.success {
+        return Err(AppError::Shell(format!(
+            "xdg-open {parent} failed{}: {}",
+            if out.timed_out { " (timed out)" } else { "" },
+            out.stderr.trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Any other non-Windows target (FreeBSD etc.): say so instead of pretending
+/// to have opened anything.
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+fn reveal_in_explorer(path: &std::path::Path) -> CmdResult<()> {
+    Err(AppError::Shell(format!(
+        "revealing files in a file manager is not implemented on this platform: {}",
+        path.display()
+    )))
 }
