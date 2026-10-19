@@ -105,6 +105,16 @@ pub fn run() {
             // here on — emitting before this runs would panic on a name lookup.
             builder.mount_events(app);
 
+            // macOS 26 Liquid Glass. Must run before the first paint, and on
+            // the main thread (which `setup` is), because the library inserts
+            // an NSGlassEffectView into the window's view hierarchy.
+            //
+            // Deliberately first and non-fatal: a missing material is a
+            // cosmetic regression, so it must never stop the rest of startup
+            // (event registry, kernel supervisor, geo scheduler) from running.
+            let glass = crate::core::glass::install(app.handle());
+            eprintln!("[startup] {}", glass.describe());
+
             let handle = app.handle().clone();
             crate::core::shutdown::install(&handle);
             // M9: hand the AppHandle to the elevate module so the
