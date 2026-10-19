@@ -599,7 +599,20 @@ mod platform {
     /// Linux has no Wintun/UAC elevation step: mihomo only needs the
     /// `cap_net_admin` (+ `cap_net_bind_service`) capabilities, so we spawn
     /// the sidecar directly instead of failing with a Windows-only error.
-    #[cfg(target_os = "linux")]
+    /// Apple Silicon ships the `aarch64` triple; Intel Macs get `x86_64`.
+    ///
+    /// `cfg!(target_arch = ...)` rather than a fourth `cfg` arm: the
+    /// binary name is *data*, not a compile-time branch, so one resolver
+    /// body covers both architectures instead of two copies that must be
+    /// kept in sync forever.
+    #[cfg(target_os = "macos")]
+    const SIDECAR_BIN_MACOS: &str = if cfg!(target_arch = "aarch64") {
+        "mihomo-aarch64-apple-darwin"
+    } else {
+        "mihomo-x86_64-apple-darwin"
+    };
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn resolve_mihomo_binary<R: Runtime>(
         app: &AppHandle<R>,
         work_dir: &Path,
@@ -607,7 +620,10 @@ mod platform {
         use tauri::path::BaseDirectory;
         use tauri::Manager;
 
+        #[cfg(target_os = "linux")]
         const SIDECAR_BIN: &str = "mihomo-x86_64-unknown-linux-gnu";
+        #[cfg(target_os = "macos")]
+        const SIDECAR_BIN: &str = SIDECAR_BIN_MACOS;
         const SIDECAR_BIN_FALLBACK: &str = "mihomo";
         const SOURCE_BINARIES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/binaries");
 
@@ -662,14 +678,6 @@ mod platform {
         )))
     }
 
-    #[cfg(target_os = "macos")]
-    pub(super) fn resolve_mihomo_binary<R: Runtime>(
-        _app: &AppHandle<R>,
-        _work_dir: &Path,
-    ) -> Result<PathBuf> {
-        Err(AppError::Tun("elevation is Windows-only in Phase 1".into()))
-    }
-
     #[cfg(target_os = "linux")]
     pub(super) fn runas_spawn(
         binary: &Path,
@@ -702,17 +710,78 @@ mod platform {
         Ok((child.id(), Some(child), None))
     }
 
+    /// macOS TUN requires genuine `root`: unlike Linux there are no file
+    /// capabilities on macOS, so `cap_net_admin` is simply not available
+    /// and the kernel binary cannot be pre-authorised at install time.
+    ///
+    /// The elevation mechanism is `sudo -n` (`--non-interactive`): it
+    /// succeeds only when the user has passwordless sudo for the command,
+    /// and fails instantly otherwise. That is deliberate on both sides:
+    ///
+    ///   * We never prompt. A GUI app cannot render a secure password
+    ///     prompt, and caching the password to do so would put a root
+    ///     credential in the app's memory (and in `runtime.log`, which
+    ///     this project deliberately persists for crash forensics).
+    ///   * `sudo -n` cannot block, so a TUN toggle can never hang on an
+    ///     invisible password prompt — the same bounded-execution
+    ///     discipline `networksetup` and `pkill` follow.
+    ///
+    /// When it fails, `tun_startup_hint` hands the user the exact
+    /// `sudoers` line to install, which is a one-time, reviewable change.
     #[cfg(target_os = "macos")]
     pub(super) fn runas_spawn(
-        _binary: &Path,
-        _work_dir: &Path,
-        _config_path: &Path,
+        binary: &Path,
+        work_dir: &Path,
+        config_path: &Path,
     ) -> Result<(u32, Option<std::process::Child>, Option<ProcHandle>)> {
-        Err(AppError::Tun("elevation is Windows-only in Phase 1".into()))
+        // Same pre-flight as Linux: a previous kernel still holding 9091 /
+        // 7897 makes the new one die on bind, which reads as a crash loop.
+        pkill_all();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        let mut child = std::process::Command::new("sudo")
+            // `-n` never prompts; `-S` is deliberately NOT used (it would
+            // read the password from our stdin).
+            .arg("-n")
+            .arg(binary)
+            .arg("-d")
+            .arg(work_dir)
+            .arg("-f")
+            .arg(config_path)
+            .stdin(std::process::Stdio::null())
+            // sudo relays the child's stdout/stderr, so kernel logs still
+            // reach the pipe `sidecar.rs` drains.
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| AppError::Tun(format!("failed to launch `sudo`: {e}")))?;
+
+        let pid = child.id();
+
+        // `sudo -n` exits immediately with a non-zero status when it would
+        // have asked for a password. Catching that here turns an opaque
+        // "kernel never became healthy" into an actionable message.
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Err(AppError::Tun(format!(
+                    "`sudo -n` refused to launch the TUN kernel (exit {status}).                      Grant passwordless sudo for the kernel, or run FlexClash once                      with administrator rights."
+                )));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Err(AppError::Tun(format!(
+                    "could not probe the `sudo -n` child: {e}"
+                )));
+            }
+        }
+
+        // No extra OS handle on macOS: the `Child` is both handle and reap.
+        Ok((pid, Some(child), None))
     }
 
     /// Last-resort sweep by process name. Bounded: a wedged `pkill` must not
     /// be able to hold the TUN transition open.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn pkill_all() {
         if let Ok(out) = crate::core::proc::run_with_timeout(
             "pkill",
@@ -726,9 +795,16 @@ mod platform {
     }
 
     /// Grace period between SIGTERM and the SIGKILL escalation.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     const TERM_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
-    #[cfg(target_os = "linux")]
+    /// Terminate a privileged kernel we spawned ourselves.
+    ///
+    /// Shared by Linux and macOS: both keep the `std::process::Child`, so
+    /// SIGTERM → grace → SIGKILL escalation plus a `Child`-level reap is
+    /// exactly the right sequence on either, and a `<defunct>` zombie (or,
+    /// on macOS, a reaped-but-unwaited root child) is impossible.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn graceful_stop(
         pid: u32,
         mut child: Option<std::process::Child>,
@@ -802,15 +878,6 @@ mod platform {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(super) fn graceful_stop(
-        _pid: u32,
-        _child: Option<std::process::Child>,
-        _handle: Option<ProcHandle>,
-    ) -> Result<()> {
-        Ok(())
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -888,7 +955,44 @@ pub fn tun_startup_hint<R: Runtime>(app: &AppHandle<R>) -> Option<String> {
     ))
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Friendly hint appended to TUN startup failures on macOS.
+///
+/// macOS has no file capabilities, so the `setcap` hint Linux gets is
+/// useless here — the kernel genuinely needs root every launch. We hand
+/// over the exact `sudoers` line instead: it is the only supported way to
+/// let a GUI app run one specific binary as root without ever seeing the
+/// user's password.
+///
+/// `NOPASSWD` scoped to the resolved kernel path (not a bare `sudoers`
+/// entry for the user) so a compromised FlexClash cannot inherit a
+/// general root shell.
+#[cfg(target_os = "macos")]
+pub fn tun_startup_hint<R: Runtime>(app: &AppHandle<R>) -> Option<String> {
+    let path = crate::core::sidecar::work_dir_for(app)
+        .ok()
+        .and_then(|work_dir| platform::resolve_mihomo_binary(app, &work_dir).ok())
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "<内核路径>".to_string());
+    let user = whoami_short();
+    let hint = format!(
+        "macOS 开启 TUN 需要管理员权限。请执行一次：\n\
+         sudo visudo -f /etc/sudoers.d/flexclash\n\
+         内容为：\n\
+         {user} ALL=(root) NOPASSWD: {path}\n\
+         （该规则仅允许以 root 运行 FlexClash 内核，不授予其他提权能力）"
+    );
+    Some(hint)
+}
+
+/// Current login name, best effort.
+#[cfg(target_os = "macos")]
+fn whoami_short() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| "$(whoami)".to_string())
+}
+
+#[cfg(target_os = "windows")]
 pub fn tun_startup_hint<R: Runtime>(_app: &AppHandle<R>) -> Option<String> {
     None
 }

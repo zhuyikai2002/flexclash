@@ -22,14 +22,18 @@
 // is "best effort" — the function never aborts.
 // ============================================================================
 
-use std::time::Duration;
-
 /// Budget for every external helper the sweep shells out to.
 ///
 /// The sweep runs inside the TUN transition, so an unbounded helper here is
 /// what used to freeze the whole app: `netsh interface delete interface`
 /// blocks indefinitely when the adapter is still owned by a live process.
 /// Five seconds is far beyond any healthy `route`/`netsh` round-trip.
+///
+/// The import is gated with the constant: on a platform that shells out to
+/// nothing, an unconditional `use` is itself a warning, and CI runs
+/// `clippy -D warnings`.
+#[cfg(target_os = "windows")]
+use std::time::Duration;
 #[cfg(target_os = "windows")]
 const SWEEP_TIMEOUT: Duration = Duration::from_secs(5);
 
