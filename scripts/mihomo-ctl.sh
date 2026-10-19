@@ -53,6 +53,9 @@ case "$_ctl_raw" in
   *)   CONTROLLER="127.0.0.1:$_ctl_raw" ;;
 esac
 
+# controller 的纯端口部分，供端口冲突检查使用。
+CONTROLLER_PORT="${CONTROLLER##*:}"
+
 START_TIMEOUT=15
 STOP_TIMEOUT=8
 
@@ -102,6 +105,11 @@ preflight() {
     missing=1
   fi
 
+  # 端口冲突检查。**必须在启动前做**，否则两个内核会互相抢占 9091，
+  # 表现为界面显示"内核已启动"但所有 API 请求 connection refused——
+  # 错误信息完全指不到真正的原因上。
+  check_port_conflicts
+
   # sudo -n 是否可用。探测方式：向一个不存在的 pid 发信号。
   # 若规则没生效，sudo 会报 "a password is required"——这比检查 exit code
   # 可靠，因为"权限不足"和"需要密码"共享非零退出码。
@@ -116,6 +124,58 @@ preflight() {
   fi
 
   [ "$missing" -eq 0 ]
+}
+
+# 谁在监听我们的端口。只有当监听者**不是**我们自己记录的那个 pid 时才算冲突。
+listeners_on() {
+  lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null | sort -u
+}
+
+# 在启动前把冲突讲清楚。返回 0 表示可以继续启动。
+check_port_conflicts() {
+  local mine conflicts=0 p
+  mine="$(read_pid 2>/dev/null || true)"
+
+  local -a ports=("$CONTROLLER_PORT" "$MIXED_PORT")
+  local -a names=("控制器" "混合端口")
+  local i port pids other
+
+  for i in "${!ports[@]}"; do
+    port="${ports[$i]}"
+    pids="$(listeners_on "$port")"
+    [ -n "$pids" ] || continue
+
+    # 过滤掉我们自己启的那个，剩下的才是真冲突。
+    other=""
+    for p in $pids; do
+      [ "$p" = "$mine" ] || other="$other $p"
+    done
+    [ -n "$other" ] || continue
+
+    conflicts=$((conflicts+1))
+    warn "端口 ${port}（${names[$i]}）已被其他进程占用："
+    for p in $other; do
+      local cmd
+      cmd="$(ps -o command= -p "$p" 2>/dev/null | cut -c1-90)"
+      printf '      pid %-7s %s\n' "$p" "${cmd:-（未知）}" >&2
+    done
+  done
+
+  if [ "$conflicts" -gt 0 ]; then
+    echo >&2
+    err "存在端口冲突，未启动。"
+    cat >&2 <<'HINT'
+  常见原因与处理：
+    · flexclash 应用已经在跑 —— 它自己管理内核，不需要本脚本。
+      先关掉应用窗口，再执行本脚本；或直接用应用内的开关。
+    · 另一个 mihomo 实例（常见于 Homebrew 版）——
+      它通常在跑自己的 ~/.config/mihomo，与本项目无关。
+      确认无用后可停：sudo -n /usr/bin/pkill -f mihomo
+      （注意：这会结束所有 mihomo，请先确认没有别的在用）
+HINT
+    return 1
+  fi
+  return 0
 }
 
 # 是否需要 root：配置里 tun 段真正 **enabled** 才需要。
@@ -173,7 +233,7 @@ mixed_port_open() {
 # 启动
 # --------------------------------------------------------------------------
 do_start() {
-  local pid
+  local pid=""
   if pid="$(read_pid)" && pid_is_ours "$pid"; then
     warn "mihomo 已在运行 (pid=$pid)"
     return 0
@@ -181,6 +241,9 @@ do_start() {
   # PID 文件残留：清掉后重走流程。
   [ -f "$PID_FILE" ] && rm -f "$PID_FILE"
 
+  # `local pid=""` 的初始化不可省。`if pid="$(read_pid)"` 在 read_pid 返回
+  # 非零时，bash 会把 pid 置空但**保留它为未定义**的状态；`set -u` 之下，
+  # 后面任何 `$pid` 引用都会直接终止整个脚本。顶层的 toggle 分支同样如此。
   local args=(-d "$WORK_DIR" -f "$CONFIG_FILE")
   if config_needs_tun; then
     args+=(--tun-stack=mixed)
@@ -205,7 +268,7 @@ do_start() {
   local waited=0
   while [ "$waited" -lt "$START_TIMEOUT" ]; do
     if controller_healthy >/dev/null 2>&1; then
-      ok "mihomo 已启动 (pid=$pid，用时 ${waited}s)"
+      ok "mihomo 已启动 (pid=${pid}，用时 ${waited}s)"
       info "控制器 http://$CONTROLLER  ·  混合端口 $MIXED_PORT"
       return 0
     fi
@@ -349,7 +412,11 @@ case "${1:-status}" in
   status)         do_status ;;
   logs)           do_logs "${2:-40}" ;;
   toggle)
-    if pid="$(read_pid)" && pid_is_ours "$pid"; then do_stop; else do_start; fi ;;
+    # 同样必须先初始化：`read_pid` 返回非零时 bash 会让 pid 处于"已赋值但
+    # 未定义"的状态，`set -u` 下紧接着的 `pid_is_ours "$pid"` 会中止脚本。
+    # 这正是桌面快捷方式双击后报 `pid?: unbound variable` 的原因。
+    tpid=""
+    if tpid="$(read_pid)" && pid_is_ours "$tpid"; then do_stop; else do_start; fi ;;
   *)
     printf '用法: %s {start|stop|restart|status|logs|toggle}\n' "${0##*/}"
     printf '\n环境变量:\n'
