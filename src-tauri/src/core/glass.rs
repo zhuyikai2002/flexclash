@@ -49,7 +49,13 @@
 // view is invisible behind it.
 // ============================================================================
 
-use tauri::{Manager, Runtime};
+// `Manager` is deliberately NOT imported here. It is only needed by
+// `get_webview_window`, which lives inside the macOS-only branch — a
+// top-level `use tauri::{Manager, Runtime};` would leave `Manager` unused on
+// Windows and Linux, and the CI runs `cargo clippy -- -D warnings` there, so
+// the warning becomes a hard build failure. The trait is imported at the
+// point of use instead.
+use tauri::Runtime;
 
 /// Outcome of the glass install attempt, for logging and for tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +116,9 @@ pub fn install<R: Runtime>(app: &tauri::AppHandle<R>) -> GlassStatus {
 
 #[cfg(target_os = "macos")]
 fn install_macos<R: Runtime>(app: &tauri::AppHandle<R>) -> GlassStatus {
+    // Imported here rather than at module scope: see the note on the
+    // `use tauri::Runtime;` line above.
+    use tauri::Manager;
     use window_vibrancy::{apply_liquid_glass, LiquidGlassOptions, NSGlassEffectViewStyle};
 
     // The window label is set in tauri.conf.json. Getting it wrong would
