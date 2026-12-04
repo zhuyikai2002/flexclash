@@ -13,7 +13,7 @@
 [![Release](https://img.shields.io/github/v/release/zhuyikai2002/flexclash?include_prereleases&label=release)](https://github.com/zhuyikai2002/flexclash/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-0078D4?logo=windows&logoColor=white)](#平台支持)
-[![Version](https://img.shields.io/badge/release-v0.6.3-success)](https://github.com/zhuyikai2002/flexclash/releases)
+[![Version](https://img.shields.io/badge/release-v0.6.4-success)](https://github.com/zhuyikai2002/flexclash/releases)
 
 <strong>Web 前端打包 ~100 KB gzip · 待机 CPU 趋近 0% · 编译期类型强契约 · 0 警告 0 类型错误</strong>
 
@@ -31,7 +31,7 @@
 
 ### 为什么选择 FlexClash？
 
-| 痛点 | 传统方案 | FlexClash (v0.6.3) |
+| 痛点 | 传统方案 | FlexClash (v0.6.4) |
 |------|----------|-------------------|
 | 资源常驻 | Electron 内存 ≥ 300 MB，后台易 OOM | Tauri 架构，待机内存低，CPU 趋近 0.0% |
 | 系统代理 | 单一系统绑定，切换易断网 | WinINET / GNOME gsettings 双平台原子切换 |
@@ -212,7 +212,7 @@ cd src-tauri && cargo check
 
 ## 下载与安装
 
-### GitHub Actions 多平台产物（v0.6.3）
+### GitHub Actions 多平台产物（v0.6.3 起）
 
 推送 `v*` tag 自动触发 `.github/workflows/release.yml` 矩阵构建，经 `tauri-action` 自动发布到 [Releases](https://github.com/zhuyikai2002/flexclash/releases)：
 
@@ -233,6 +233,33 @@ makepkg -si
 
 ---
 
+## 发版历史
+
+按时间顺序（GitHub Releases）：
+
+| 版本 | 日期 | 主题 |
+|------|------|------|
+| [v0.1.0](https://github.com/zhuyikai2002/flexclash/releases/tag/v0.1.0) | 2026-09-08 | The Genesis Release：集成 Mihomo 内核、全静默后台、告别黑窗口与孤儿进程 |
+| [v0.2.0](https://github.com/zhuyikai2002/flexclash/releases/tag/v0.2.0) | 2026-09-08 | Core IPC & Platform Architecture：Rust 统一门面（12+ API）+ Specta 类型契约 |
+| [v0.2.1](https://github.com/zhuyikai2002/flexclash/releases/tag/v0.2.1) | 2026-09-08 | Silent TUN、自动更新通道、韧性加固 |
+| [v0.2.2](https://github.com/zhuyikai2002/flexclash/releases/tag/v0.2.2) | 2026-09-11 | 纯静默 TUN 架构：`CREATE_NO_WINDOW` + `SW_HIDE`，消除提权黑框 |
+| [v0.2.3](https://github.com/zhuyikai2002/flexclash/releases/tag/v0.2.3) | 2026-09-11 | 内核守护：Windows Job Object（`KILL_ON_JOB_CLOSE`）兜底子进程回收 |
+| [v0.2.4](https://github.com/zhuyikai2002/flexclash/releases/tag/v0.2.4) | 2026-09-12 | 回归修复：TUN 无法转发流量 + 「重置应用」清理不彻底 |
+| [v0.2.5](https://github.com/zhuyikai2002/flexclash/releases/tag/v0.2.5) | 2026-09-13 | TUN 进阶开关落地（严格路由 / DNS 劫持）+ DNS 泄漏修复 |
+| [v0.3.0](https://github.com/zhuyikai2002/flexclash/releases/tag/v0.3.0) | 2026-09-16 | 迭代版本（详见完整变更） |
+| [v0.4.0](https://github.com/zhuyikai2002/flexclash/releases/tag/v0.4.0) | 2026-09-16 | Geo 库自动保鲜 + 数据面下沉 Rust + 万级节点列表（19 commits / 88 files / +6610 −1603） |
+| [v0.6.0](https://github.com/zhuyikai2002/flexclash/releases/tag/v0.6.0) | 2026-09-17 | 自动死链清理 + 内核彻底可控（12 commits / 61 files / +5734 −475，含 v0.5.x 升级体验） |
+| [v0.6.1](https://github.com/zhuyikai2002/flexclash/releases/tag/v0.6.1) | 2026-09-17 | 交互与视觉打磨（滚动 / 点击 / 动画） |
+| [v0.6.2](https://github.com/zhuyikai2002/flexclash/releases/tag/v0.6.2) | 2026-09-19 | 核心体验与 Bugfix 专场 |
+| [v0.6.3](https://github.com/zhuyikai2002/flexclash/releases/tag/v0.6.3) | 2026-09-21 | 多平台产物：`deb` / `rpm` / `AppImage` + NSIS `exe` / `msi` |
+| [v0.6.4](https://github.com/zhuyikai2002/flexclash/releases/tag/v0.6.4) | 2026-10-10 | 根因清理：TUN 关闭卡死连根拔起，内核升级至 Mihomo v1.19.32，界面版本号改由二进制回答 |
+
+节奏上的三条观察：
+
+- **09-08 → 09-13 六天七版**：v0.1 → v0.2.5，集中焊死「桌面壳 ↔ 内核」之间的缝隙（静默提权、进程守护、TUN 转发、DNS 泄漏）。
+- **09-16 → 09-17 一天两个大版本**：v0.3 → v0.4 → v0.6，重心从「能用」转向「工程边界」：Geo 自动更新、数据面下沉 Rust、编译期类型强校验。
+- **09-19 → 10-10 三版全是修**：v0.6.2 纯 bugfix、v0.6.4 把 v0.6.3 的「按住症状」改成「拔掉根因」。
+
 ## 构建发布
 
 ```bash
@@ -240,12 +267,12 @@ makepkg -si
 npm run tauri build
 ```
 
-### 产物参考 (v0.6.3)
+### 产物参考 (v0.6.4)
 
-- Windows NSIS 安装包：`src-tauri/target/release/bundle/nsis/FlexClash_0.6.3_x64-setup.exe`
-- Windows MSI 企业包：`src-tauri/target/release/bundle/msi/FlexClash_0.6.3_x64_en-US.msi`
-- Linux Debian 包：`src-tauri/target/release/bundle/deb/FlexClash_0.6.3_amd64.deb`
-- Linux AppImage：`src-tauri/target/release/bundle/appimage/FlexClash_0.6.3_amd64.AppImage`
+- Windows NSIS 安装包：`src-tauri/target/release/bundle/nsis/FlexClash_0.6.4_x64-setup.exe`
+- Windows MSI 企业包：`src-tauri/target/release/bundle/msi/FlexClash_0.6.4_x64_en-US.msi`
+- Linux Debian 包：`src-tauri/target/release/bundle/deb/FlexClash_0.6.4_amd64.deb`
+- Linux AppImage：`src-tauri/target/release/bundle/appimage/FlexClash_0.6.4_amd64.AppImage`
 
 > CI 门禁（`.github/workflows/ci.yml`，push/PR）：`cargo fmt`、`clippy -D warnings`、Rust 单测、bindings 漂移检查、`vue-tsc`。发布（`.github/workflows/release.yml`，`v*` tag）：Ubuntu-22.04 / Windows-latest 矩阵 + `tauri-action` 自动打包上传，含更新器 `latest.json`；Mihomo sidecar 由 `fetch-mihomo` composite action 按平台下载并做 sha256 校验。
 
