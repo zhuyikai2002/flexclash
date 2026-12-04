@@ -2,12 +2,36 @@
 
 **项目**：flexclash（zhuyikai2002/flexclash）v0.6.4
 **分支**：`feat/macos-system-proxy`
-**日期**：2026-10-19
+**日期**：2026-10-19（状态更新于 2026-12-04）
 **环境**：macOS 26.2 (build 25C56) · arm64 · Rust 1.99.1 · Node 22.19.0
 
 ---
 
-## 一句话结论
+## 状态更新（2026-12-04）
+
+本文写于提交之前。后续进展：
+
+| 项 | 状态 |
+|---|---|
+| 代码提交 | 全部完成，分支上共 **11 个 commit**（`main..HEAD`），工作区干净 |
+| 静态检查 | fmt 干净 · clippy `--all-targets` 0 error 0 warning · `cargo test --lib` **200 passed** |
+| **Liquid Glass** | **✅ 已实测生效** —— 启动日志输出 `liquid glass applied (native macOS 26+)` |
+| `npm run dev` | **✅ 全链路跑通** —— Vite 就绪 → Rust 编译 → 应用启动 → 内核 v1.19.32 起来（9091 响应） |
+| 配置键名 | 修正：`bundle.macOS` 必须是驼峰（`macos` 只是 serde 别名，CLI 的 JSON Schema 校验只认规范名） |
+| 环境 | cargo 已写入 `~/.zprofile`（rustup env 脚本），登录 shell 可用 |
+| sudoers | 已安装 5 条免密规则（`pkill` 规则已移除，改为按 work_dir 精确击杀） |
+| 桌面快捷方式 | `mihomo 启停.command` 与 `mihomo 控制面板.command` 均已生成 |
+
+**仍待实机验证**：TUN 启停 + utun 创建/清理 · 系统代理实机切换 ·
+Liquid Glass 的视觉观感（逻辑已生效，样式仍需肉眼确认）。
+
+**发布侧缺口**：`release.yml` 的矩阵只有 ubuntu-22.04 与 windows-latest，
+**没有 macOS runner**，因此 GitHub Releases 目前不产出 macOS 产物。
+README 的平台徽章已相应修正（此前误含 macOS）。
+
+---
+
+## 一句话结论（写于 2026-10-19）
 
 macOS 端从「三个入口全部返回 not implemented」到**系统代理、TUN 免密启停、
 打包链路、原生 Liquid Glass、独立控制面板**全部打通，静态检查与单测全绿；

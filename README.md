@@ -12,7 +12,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/zhuyikai2002/flexclash/ci.yml?branch=main&label=CI&logo=githubactions&logoColor=white)](https://github.com/zhuyikai2002/flexclash/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/zhuyikai2002/flexclash?include_prereleases&label=release)](https://github.com/zhuyikai2002/flexclash/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-0078D4?logo=windows&logoColor=white)](#平台支持)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-0078D4?logo=windows&logoColor=white)](#平台支持)
 [![Version](https://img.shields.io/badge/release-v0.6.3-success)](https://github.com/zhuyikai2002/flexclash/releases)
 
 <strong>Web 前端打包 ~100 KB gzip · 待机 CPU 趋近 0% · 编译期类型强契约 · 0 警告 0 类型错误</strong>
@@ -171,7 +171,7 @@ graph TB
 | Windows 11 | ✅ 完整支持 | WinINET / 注册表原子操作 | 支持原生 Mica 背景 + Wintun |
 | Windows 10 | ✅ 完整支持 | WinINET / 注册表原子操作 | 支持 Acrylic 背景 + Wintun |
 | Linux (GNOME / WSL2 / Arch) | ✅ 完整支持 | gsettings 原生控制 | 平台条件编译，0 Error 构建；Arch/EndeavourOS 提供 PKGBUILD 一键安装 |
-| macOS | 🚧 开发中 | networksetup（已实现） | 系统代理三族读写 + 配置快照还原已落地；TUN 走 `sudo -n`，待打包与实机 TUN 验证 |
+| macOS | 🚧 开发中 | networksetup（已实现） | 系统代理三族读写 + 配置快照还原已落地；原生 Liquid Glass（macOS 26+）已接入；TUN 走 `sudo -n` 免密方案，待实机 TUN 验证与发布流水线 |
 
 ---
 
