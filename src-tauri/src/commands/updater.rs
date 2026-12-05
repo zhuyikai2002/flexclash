@@ -61,12 +61,21 @@ pub fn update_mode() -> UpdateMode {
 }
 
 /// True when this process may safely replace its own executable.
+///
+/// Windows installs are always self-updating (NSIS/MSI own the per-user
+/// install dir), so the helper is only consulted on other platforms.
+#[cfg(not(target_os = "windows"))]
 fn can_self_update() -> bool {
     update_mode() == UpdateMode::SelfUpdate
 }
 
 /// Error text shown to package-manager users instead of a bare permission
 /// failure. Kept in one place so the UI and logs agree.
+///
+/// Only reachable on targets where `update_mode()` can return `SystemManaged`
+/// (i.e. non-Windows); gating the constant keeps Windows builds free of a
+/// `dead_code` warning under `clippy -D warnings`.
+#[cfg(not(target_os = "windows"))]
 const SYSTEM_MANAGED_HINT: &str =
     "this build was installed by your system package manager, so it cannot update itself; \
      please upgrade through it instead (e.g. `yay -Syu flexclash-bin` on Arch, \
@@ -174,6 +183,11 @@ pub async fn install_update(app: AppHandle, state: State<'_, PendingUpdate>) -> 
     //     then discovering the binary is root-owned is what used to strand
     //     users with no proxy and a misleading "dns resolve failed" symptom.
     //     Drop the parked bytes too so the UI can't retry into the same wall.
+    //
+    //     Windows installs always own their install dir, so `can_self_update()`
+    //     is a compile-time `true` there and this branch would be dead code —
+    //     gate it to the platforms that can actually be package-managed.
+    #[cfg(not(target_os = "windows"))]
     if !can_self_update() {
         let _ = state.0.lock().map(|mut p| p.take());
         return Err(format!("install failed: {SYSTEM_MANAGED_HINT}"));
