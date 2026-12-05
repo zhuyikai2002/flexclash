@@ -46,25 +46,26 @@ pub enum UpdateMode {
 #[tauri::command]
 #[specta::specta]
 pub fn update_mode() -> UpdateMode {
-    #[cfg(target_os = "windows")]
-    {
-        UpdateMode::SelfUpdate
+    if cfg!(target_os = "windows") {
+        // NSIS/MSI install into a per-user dir the updater owns outright.
+        return UpdateMode::SelfUpdate;
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        if std::env::var_os("APPIMAGE").is_some() {
-            UpdateMode::SelfUpdate
-        } else {
-            UpdateMode::SystemManaged
-        }
+    // Elsewhere the AppImage runtime is the only layout we own the binary in;
+    // anything else (distro packages under /usr/bin) belongs to the package
+    // manager. `cfg!` keeps this a single expression so clippy never sees an
+    // unreachable/duplicate block on either platform.
+    if std::env::var_os("APPIMAGE").is_some() {
+        UpdateMode::SelfUpdate
+    } else {
+        UpdateMode::SystemManaged
     }
 }
 
 /// True when this process may safely replace its own executable.
 ///
-/// Windows installs are always self-updating (NSIS/MSI own the per-user
-/// install dir), so the helper is only consulted on other platforms.
-#[cfg(not(target_os = "windows"))]
+/// Kept platform-agnostic (it just reads `update_mode()`) so the refusal guard
+/// in `install_update` is a single shared branch rather than two cfg-gated
+/// copies that clippy has to reason about separately per target.
 fn can_self_update() -> bool {
     update_mode() == UpdateMode::SelfUpdate
 }
@@ -72,10 +73,10 @@ fn can_self_update() -> bool {
 /// Error text shown to package-manager users instead of a bare permission
 /// failure. Kept in one place so the UI and logs agree.
 ///
-/// Only reachable on targets where `update_mode()` can return `SystemManaged`
-/// (i.e. non-Windows); gating the constant keeps Windows builds free of a
-/// `dead_code` warning under `clippy -D warnings`.
-#[cfg(not(target_os = "windows"))]
+/// Unconditional on purpose: the guard that references it is reachable on
+/// every platform (`can_self_update()` is a runtime check), and gating the
+/// constant instead made Windows builds treat it as dead code under
+/// `clippy -D warnings`.
 const SYSTEM_MANAGED_HINT: &str =
     "this build was installed by your system package manager, so it cannot update itself; \
      please upgrade through it instead (e.g. `yay -Syu flexclash-bin` on Arch, \
@@ -184,10 +185,9 @@ pub async fn install_update(app: AppHandle, state: State<'_, PendingUpdate>) -> 
     //     users with no proxy and a misleading "dns resolve failed" symptom.
     //     Drop the parked bytes too so the UI can't retry into the same wall.
     //
-    //     Windows installs always own their install dir, so `can_self_update()`
-    //     is a compile-time `true` there and this branch would be dead code —
-    //     gate it to the platforms that can actually be package-managed.
-    #[cfg(not(target_os = "windows"))]
+    //     Windows installs always own their install dir, so the guard is a
+    //     no-op there; `cfg!` inside keeps a single code path for both
+    //     platforms instead of making clippy prove the same thing twice.
     if !can_self_update() {
         let _ = state.0.lock().map(|mut p| p.take());
         return Err(format!("install failed: {SYSTEM_MANAGED_HINT}"));
