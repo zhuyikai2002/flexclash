@@ -1,44 +1,59 @@
-🚀 What's New in v0.6.4
+🚀 What's New in v0.6.5
 
-v0.6.3 修好了 TUN 关不掉的卡死，但那只是把症状按住；v0.6.4 把**根因连同它藏着的三处连带问题一起挖干净**，顺带把内核推到 **v1.19.32**，并让界面上的版本号从此由二进制自己回答。
+v0.6.4 让 TUN 关得掉、进程杀得死。v0.6.5 修的是**另一个把用户坑得更隐蔽的方向**：应用内「检查更新」在包管理器安装的版本上注定失败，而且失败时顺手把内核杀了——用户看到的却不是更新报错，而是**整个代理瘫掉、DNS 解析全部失败**。
 
-一句话总结：**该杀的进程一定杀得掉，该有的超时一定等不到，该显示的版本一定是真的。**
+一句话总结：**装不上就直说装不上，别再顺手拆掉用户正在用的网络。**
 
-## 🛑 TUN 开关卡死：三个真正的根因
+## 🔒 包管理器安装不再尝试自我替换（首要根因）
 
-此前点击「关闭 TUN」偶发界面整体无响应。这不是单点 Bug，而是一条**从 Windows 提权、内核回收一路错到 Linux 信号 escalation** 的因果链。
+从 Arch（`flexclash-bin`）、Debian（`.deb`）、Fedora（`.rpm`）安装的用户，可执行文件位于 `/usr/bin/flexclash`，**属主是 root**。而应用内更新器下载的是 AppImage（约 104 MB），并试图用 `Update::install` **直接覆盖那个 root 拥有的文件**：
 
-- **Windows 提权进程回收死锁（首要根因）**：应用以 `asInvoker` 完整性级别运行，UAC 提权拉起的内核是高完整性进程，于是 `taskkill` **会被 Windows 的 UIPI 直接拒绝**。而原先的兜底又用镜像名 `mihomo.exe` 去找进程，打包出来的真名却是 `mihomo-x86_64-pc-windows-msvc.exe`，**永远匹配不到任何东西**。更糟的是：无论失败与否，代码都把它当作「已成功」返回。
-  结果是：内核死死占着 9091/7897 不退 → 配置被强行剥离 → Sidecar 在它之上重启 → 秒崩 → supervisor 退避重试 → 熔断。**现在改为经 `ShellExecuteExW` + `SEE_MASK_NOCLOSEPROCESS` 取得内核进程句柄，用 `TerminateProcess` 跨完整性级别真正终结**，并如实上报成功与失败。
-- **锁把阻塞工作全圈了进去**：整个 TUN 状态迁移期间持一把 `Mutex`，而临界区里串行着最多六次**无超时的**外部调用（`taskkill` × 2、`route print`、`route delete` × N、`netsh` × 3）。任何一次卡住，整条状态机连同所有 IPC 一起僵住。**现在状态锁降级为 RAII 令牌（`AtomicBool` + 守卫），阻塞体移出异步运行时。**
-- **Linux 侧的信号升级从不触发**：`kill -TERM` 返回 0 只代表**信号已投递**，不代表进程已退出，代码却据此认定优雅关闭成功，SIGKILL 升级路径**从未执行**，随后是一个无上限的 `child.wait()`。**现在按真实时钟判定**：宽限期到点才升级 SIGKILL，回收也全程有界。
+```
+install failed: Permission denied (os error 13)
+```
 
-## ⏱️ 全链路有界超时（bounded timeouts）
+这不是用户操作错误，而是**「包管理器安装」与「应用内自更新」天生互斥**——文件所有权在系统，不在应用。
 
-新增统一进程执行器，**所有**阻塞式外部调用（`taskkill` / `pkill` / `route` / `netsh` / `mihomo -v`）一律走它，两条铁律：
+- 新增 `UpdateMode`（`selfUpdate` / `systemManaged`），由 AppImage 运行时导出的 `APPIMAGE` 环境变量判定——这是**唯一**「应用自己拥有该可执行文件」的布局。
+- 新增 `update_mode` 命令暴露给前端；**Windows 恒为 `selfUpdate`**（NSIS/MSI 装进用户目录，应用本就拥有它），因此 Windows 行为完全不变。
+- 设置页与更新弹窗在 `systemManaged` 下**不再给出注定失败的按钮**，改为直接展示升级路径（`yay -Syu flexclash-bin`），并说明「请通过包管理器升级后重启」。
+- 冷启动的「发现新版本」提示对这类安装**不再弹出**——它只会引导用户走进死路。
 
-- **绝不无限等待**：超预算即终止进程并返回已捕获的输出。
-- **绝不因读管道而阻塞**：stdout/stderr 在独立线程里排空，并且**超时后直接脱手而非 join**。这里藏着一个真实教训：`cmd /C ping` 会把管道交给**孙进程**，`kill` 只杀得掉直接子进程，无条件 `join()` 会一直等到孙进程 lifetimes 走完——有界等待因此必须是「短暂沉淀 + 快照 + 脱手」。
+## 💀 安装失败不再连坐内核（危害更大的连带 bug）
 
-## 📡 TUN 生命周期可观测
+这是本版真正要紧的一条。`install_update` 的执行顺序是：
 
-四个核心生命周期节点现在会打出 `[TUN_LIFECYCLE]` 日志（请求 / 槽位释放 / 内核拉起 / 停止结果），**复用既有的内核日志通道直达前端**，不引入任何新依赖。下次再遇到卡死，日志会直接告诉你它死在哪一步——包括「停止失败，TUN 保持原状」这种此前被静默吞掉的情形。
+```
+1. 关闭系统代理
+2. 停止 sidecar        ← mihomo 被杀
+3. hard_cleanup()      ← pkill -9
+4. update.install()    ← 在这里失败
+```
 
-## 🚀 内核升级至 Mihomo v1.19.32
+**第 4 步失败后没有任何回滚**。日志证据：`[sidecar] mihomo exited (code=None, signal=Some(9))`。于是：内核没了 → 7897/9091 无监听 → 所有 DNS 与代理请求失败 → 用户以为是 DNS 配置坏了，去改 DNS 配置（**这完全不解决问题**）。
 
-- **Windows / Linux 双平台二进制同步升级**，版本号与 sha256 摘要统一 pin 在 `fetch-mihomo` action 的同一处，杜绝 CI 与发布包跑在不同内核上。
-- 摘要口径保持不变：Windows 取 zip 内 exe 的哈希，Linux 取解压后二进制的哈希（gzip 头部字节不稳定，用压缩包自身的哈希做 pin 是坏主意）。
+- 现在 `systemManaged` 的拒绝发生在**第 1 步之前**，内核完全不受影响，并丢弃已下载的字节以杜绝重试重蹈覆辙。
+- 即便在合法自更新路径上仍可能失败（磁盘满、只读文件系统），现在会调用 `revive_sidecar()` 用**当前二进制**把内核拉回来——新版本本就没写到磁盘，恢复旧版正是期望行为。
+- 错误文案从裸的 `Permission denied` 改为明确指引：*这个版本由系统包管理器安装，无法自我更新，请通过它升级（例如 `yay -Syu flexclash-bin`）后重启 FlexClash*。
 
-## 🏷️ 内核版本号不再硬编码
+## 🔪 `hard_cleanup` 不再误杀系统上的同名服务
 
-订阅对话框里的 `User-Agent` 此前写死为 `mihomo/1.19.30`——**已经落后两个内核版本，而且没有任何机制会发现它过期**，结果是让用户发送一个应用自己都不会发送的 UA。
+Linux/macOS 的兜底清理用的是：
 
-- **Rust 端**新增 `get_kernel_binary_version`：直接运行 `mihomo -v` 读取二进制。它**不需要内核正在运行**——而 REST 的 `GET /version` 需要，所以 About 面板、启动前的订阅对话框都能拿到答案。
-- **前端**改为 `onMounted`/打开时读取并绑定响应式值；**前端已不存在任何 Mihomo 版本字面量**，以后升级内核无需改一行前端。
-- 解析按「`v` 前缀 + 点分数字」的**形状**扫描而非匹配整行，因此从旧的 `mihomo v1.19.x ...` 到新的 `Mihomo Meta v1.19.x ...` 横幅变化都能正确识别；该逻辑是纯函数，7 个单测覆盖新旧横幅、预发布后缀、以及 `Use tags: v1` 这类必须被拒绝的散文。
-- 版本探测同样在**带超时**的执行器内、并且**移出异步运行时**，绝不会成为新的卡死源。
+```bash
+pkill -9 -f mihomo
+```
+
+这个模式匹配**任何命令行里含 mihomo 的进程**。若用户同时跑着一个独立管理的系统服务（典型如 `/usr/local/bin/mihomo -d /etc/mihomo`，systemd 托管、占着 7890/9090），FlexClash 退出时会**把它一并 SIGKILL**——用户的流量在不知情的情况下换了守护进程，且该服务不会自动重启。
+
+现在收窄为 `-f /com.flexclash.app/mihomo`：sidecar 恒以 `-d <app data>/mihomo` 启动，锚定该路径片段即可精确命中自己的进程。同时保留 v0.6.4 引入的 `run_with_timeout` 有界预算，不会让清理阶段卡住关闭流程。
+
+## 🧹 顺带修掉一个会红的 CI 检查
+
+`route_guard.rs` 里的 `use std::time::Duration` 只被 `#[cfg(target_os = "windows")]` 的 `SWEEP_TIMEOUT` 使用，非 Windows 构建即成为未使用导入，在 `clippy -D warnings` 下直接失败。已加条件编译。
 
 ## 📝 其他
 
-- README 与 CONTRIBUTING 同步到 v1.19.32，并明确标注本次修复的 Windows UAC 回收死锁与 Linux TUN 无超时挂死。
-- 版本号在 5 处（`package.json` / `package-lock.json` × 2 / `Cargo.toml` / `Cargo.lock` / `tauri.conf.json`）全部对齐 0.6.4。
+- 版本号在 5 处（`package.json` / `package-lock.json` × 2 / `Cargo.toml` / `Cargo.lock` / `tauri.conf.json`）全部对齐 0.6.5。
+- 新增中英文文案：`updater.system_managed` / `updater.system_managed_hint` / `updater.system_managed_cmd`。
+- 全部既有测试通过（186 + 12 + 4），`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`vue-tsc` 均干净。
