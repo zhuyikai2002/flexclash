@@ -734,9 +734,12 @@ onUnmounted(() => {
           </div>
 
           <!-- Primary action + optional "view details" (the changelog now lives
-               in UpdateDialog, not inline, so the card stays compact). -->
+               in UpdateDialog, not inline, so the card stays compact).
+               Package-managed installs get guidance instead of a button that
+               can only fail on permissions. -->
           <div class="mt-2 flex flex-wrap items-center gap-2">
             <button
+              v-if="updater.canSelfUpdate"
               type="button"
               :disabled="updater.isBusy"
               @click="onUpdateAction"
@@ -758,13 +761,31 @@ onUnmounted(() => {
             </button>
 
             <button
-              v-if="updater.phase === 'available'"
+              v-if="updater.phase === 'available' && updater.canSelfUpdate"
               type="button"
               @click="updater.promptOpen = true"
               class="inline-flex items-center gap-2 rounded-lg border border-white/10 bg-white/[0.04] hover:bg-white/[0.08] text-zinc-100 px-3 py-1.5 text-xs font-medium transition-colors"
             >
               {{ t('updater.view_details') }}
             </button>
+          </div>
+
+          <!-- Package-manager installs: the feed still tells us a newer version
+               exists, but the upgrade must happen outside the app. -->
+          <div
+            v-if="!updater.canSelfUpdate"
+            class="mt-2 rounded-lg border border-amber-500/20 bg-amber-500/[0.06] p-2.5"
+          >
+            <div class="flex items-center gap-1.5 text-[11px] font-medium text-amber-300">
+              <AlertCircle class="w-3.5 h-3.5 shrink-0" />
+              {{ t('updater.system_managed') }}
+            </div>
+            <div class="mt-1 text-[10px] leading-relaxed text-zinc-400">
+              {{ t('updater.system_managed_hint') }}
+            </div>
+            <code
+              class="mt-1.5 inline-block rounded bg-black/40 px-2 py-1 font-mono text-[10px] text-zinc-300 select-all"
+            >yay -Syu flexclash-bin</code>
           </div>
 
           <!-- Status line: up-to-date / new version / error -->

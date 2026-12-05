@@ -12,8 +12,14 @@
 // API (and a plain browser preview fails soft instead of throwing).
 // ============================================================================
 
-import { commands, type UpdateInfo } from '@/bindings'
+import { commands, type UpdateInfo, type UpdateMode } from '@/bindings'
 import { call, safeListen, type UnlistenFn } from '@/utils/tauri-bridge'
+
+/** How this build was installed — drives whether self-update is offered.
+ *  `update_mode` is a plain command (no Result), so it resolves directly. */
+export function getUpdateMode(): Promise<UpdateMode> {
+  return commands.updateMode()
+}
 
 /** Payload of the `updater://progress` event. `total` is null until the
  *  server reports a content length. */

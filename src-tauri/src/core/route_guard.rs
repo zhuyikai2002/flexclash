@@ -22,6 +22,9 @@
 // is "best effort" — the function never aborts.
 // ============================================================================
 
+// Only the Windows sweep path shells out, so the budget type is otherwise
+// unused — gate the import to match, or non-Windows builds warn.
+#[cfg(target_os = "windows")]
 use std::time::Duration;
 
 /// Budget for every external helper the sweep shells out to.

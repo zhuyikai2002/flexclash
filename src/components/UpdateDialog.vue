@@ -14,7 +14,7 @@
 // ============================================================================
 
 import { computed, nextTick, onBeforeUnmount, watch } from 'vue'
-import { Download, Loader2, Sparkles, X } from 'lucide-vue-next'
+import { AlertCircle, Download, Loader2, Sparkles, X } from 'lucide-vue-next'
 import DOMPurify from 'dompurify'
 import { marked } from 'marked'
 import { useI18n } from '@/composables/useI18n'
@@ -174,7 +174,7 @@ onBeforeUnmount(() => {
 
           <!-- Footer -->
           <footer
-            v-if="updater.phase === 'available'"
+            v-if="updater.phase === 'available' && updater.canSelfUpdate"
             class="flex items-center justify-end gap-2 pt-1"
           >
             <button
@@ -191,6 +191,27 @@ onBeforeUnmount(() => {
             >
               <Download class="w-3.5 h-3.5" />
               {{ t('updater.update_now') }}
+            </button>
+          </footer>
+          <!-- Package-managed: explain the real upgrade path instead of offering
+               a button that cannot succeed. -->
+          <footer
+            v-else-if="updater.phase === 'available'"
+            class="flex items-center justify-end gap-2 pt-1"
+          >
+            <div class="mr-auto flex items-center gap-1.5 text-[11px] text-amber-300">
+              <AlertCircle class="w-3.5 h-3.5 shrink-0" />
+              {{ t('updater.system_managed') }}
+            </div>
+            <code class="rounded bg-black/40 px-2 py-1 font-mono text-[10px] text-zinc-300 select-all">
+              yay -Syu flexclash-bin
+            </code>
+            <button
+              type="button"
+              @click="close"
+              class="rounded-lg border border-white/10 bg-white/[0.04] hover:bg-white/[0.08] text-zinc-100 px-3 py-1.5 text-sm font-medium transition-colors"
+            >
+              {{ t('updater.close') }}
             </button>
           </footer>
           <footer v-else-if="updater.phase === 'error'" class="flex justify-end pt-1">

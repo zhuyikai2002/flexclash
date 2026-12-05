@@ -425,6 +425,9 @@
     "later": "Remind Me Later",
     "close": "Close",
     "error": "Update failed",
-    "view_details": "View details"
+    "view_details": "View details",
+    "system_managed": "Installed by your package manager",
+    "system_managed_hint": "Updates are delivered through your system package manager. Upgrade there, then restart FlexClash.",
+    "system_managed_cmd": "Upgrade command"
   }
 }

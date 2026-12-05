@@ -425,6 +425,9 @@
     "later": "下次再说",
     "close": "关闭",
     "error": "更新失败",
-    "view_details": "查看详情"
+    "view_details": "查看详情",
+    "system_managed": "由系统包管理器安装",
+    "system_managed_hint": "更新由系统包管理器提供。请在包管理器中升级，然后重启 FlexClash。",
+    "system_managed_cmd": "升级命令"
   }
 }

@@ -562,7 +562,18 @@ pub fn hard_cleanup() {
         budget,
     );
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let outcome = crate::core::proc::run_with_timeout("pkill", &["-9", "-f", "mihomo"], budget);
+    // Narrow the match to *our* sidecar invocation. A bare `-f mihomo` matches
+    // any process whose command line mentions mihomo — including a
+    // separately-managed system service (`/usr/local/bin/mihomo -d
+    // /etc/mihomo`) that the user runs alongside FlexClash. Killing that is
+    // both destructive and confusing: their traffic silently switches daemons.
+    // The sidecar is always launched with `-d <app data>/mihomo`, so anchor on
+    // that path fragment instead.
+    let outcome = crate::core::proc::run_with_timeout(
+        "pkill",
+        &["-9", "-f", "/com.flexclash.app/mihomo"],
+        budget,
+    );
 
     match outcome {
         Ok(o) if o.timed_out => eprintln!("[shutdown] hard_cleanup helper timed out"),
