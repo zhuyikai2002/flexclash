@@ -73,7 +73,7 @@ FlexClash 采用现代深色 Fluent 玻璃设计语言，所有面板共享自�
   - Linux：基于 Capabilities（`cap_net_admin,cap_net_bind_service=+ep`）细粒度赋权，告别整机 `sudo` 启动风险；自动处理策略路由（`ip rule` + `auto-route`/`auto-redirect`）与 fake-ip DNS
   - Windows：原生集成 Wintun 驱动与 UAC 提权，NSIS 安装器预清理僵尸 sidecar
 - **双内核生命周期调度**：常规 Sidecar 与提权 TUN 内核严格串行——TUN 期间任何 `sidecar::start` 都被统一守卫（`owns_ports`）在命令层 / supervisor / 进程拉起最深处三重拒绝，杜绝 Linux `<defunct>` 僵尸进程与 9091/7897 端口抢占
-- **提权内核真回收（v0.6.4 修复）**：Windows 侧经 `ShellExecuteExW` + `SEE_MASK_NOCLOSEPROCESS` 取得内核进程句柄，以 `TerminateProcess` 跨完整性级别终结，彻底修复 UAC 提权进程回收死锁——此前 `taskkill` 会被 UIPI 拒绝、镜像名 `mihomo.exe` 又匹配不到 `mihomo-x86_64-pc-windows-msvc.exe`，导致内核占住端口不退、Sidecar 重启后立即崩溃
+- **提权内核真回收（v 修复）**：Windows 侧经 `ShellExecuteExW` + `SEE_MASK_NOCLOSEPROCESS` 取得内核进程句柄，以 `TerminateProcess` 跨完整性级别终结，彻底修复 UAC 提权进程回收死锁——此前 `taskkill` 会被 UIPI 拒绝、镜像名 `mihomo.exe` 又匹配不到 `mihomo-x86_64-pc-windows-msvc.exe`，导致内核占住端口不退、Sidecar 重启后立即崩溃
 - **TUN 切换全链路有界超时（v0.6.4 修复）**：所有阻塞式外部调用（`taskkill` / `pkill` / `route` / `netsh` / `mihomo -v`）统一收口至带超时、且读管道超时不阻塞的进程执行器；状态锁降级为 RAII 令牌、阻塞体移出异步运行时，彻底修复 Linux TUN 无超时挂死与由此引发的界面整体无响应
 - **更新器不再自毁（v0.6.5 修复）**：应用内更新器此前无条件尝试覆盖 `/usr/bin/flexclash`——而该文件属 root，包管理器（pacman/dpkg/rpm）安装的用户必然失败；更糟的是它**先杀内核再装**，失败后不回滚，一次更新报错直接放大成整机 DNS 瘫痪。现在按 `APPIMAGE` 环境变量区分安装方式，包管理器安装改为展示升级指引而非必然失败的按钮，失败路径亦会复活内核
 - **默认端口独立**：采用混合代理端口 `7897`、REST 控制端口 `9091`，避免与常见客户端默认端口（7890/9090）产生冲突
@@ -270,12 +270,12 @@ makepkg -si
 npm run tauri build
 ```
 
-### 产物参考 (v0.6.4)
+### 产物参考 (v0.6.5)
 
-- Windows NSIS 安装包：`src-tauri/target/release/bundle/nsis/FlexClash_0.6.4_x64-setup.exe`
-- Windows MSI 企业包：`src-tauri/target/release/bundle/msi/FlexClash_0.6.4_x64_en-US.msi`
-- Linux Debian 包：`src-tauri/target/release/bundle/deb/FlexClash_0.6.4_amd64.deb`
-- Linux AppImage：`src-tauri/target/release/bundle/appimage/FlexClash_0.6.4_amd64.AppImage`
+- Windows NSIS 安装包：`src-tauri/target/release/bundle/nsis/FlexClash_0.6.5_x64-setup.exe`
+- Windows MSI 企业包：`src-tauri/target/release/bundle/msi/FlexClash_0.6.5_x64_en-US.msi`
+- Linux Debian 包：`src-tauri/target/release/bundle/deb/FlexClash_0.6.5_amd64.deb`
+- Linux AppImage：`src-tauri/target/release/bundle/appimage/FlexClash_0.6.5_amd64.AppImage`
 
 > CI 门禁（`.github/workflows/ci.yml`，push/PR）：`cargo fmt`、`clippy -D warnings`、Rust 单测、bindings 漂移检查、`vue-tsc`。发布（`.github/workflows/release.yml`，`v*` tag）：Ubuntu-22.04 / Windows-latest 矩阵 + `tauri-action` 自动打包上传，含更新器 `latest.json`；Mihomo sidecar 由 `fetch-mihomo` composite action 按平台下载并做 sha256 校验。
 
