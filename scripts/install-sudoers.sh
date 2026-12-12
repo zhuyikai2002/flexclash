@@ -5,6 +5,13 @@
 #   ./scripts/install-sudoers.sh            # 安装
 #   ./scripts/install-sudoers.sh --uninstall # 卸载
 #   ./scripts/install-sudoers.sh --check    # 只校验，不写入
+#   ./scripts/install-sudoers.sh --render /tmp/flexclash.sudoers
+#                                           # 只渲染到指定文件，不写入 /etc
+#
+# `--render` 存在的原因：渲染结果取决于**以谁的身份**执行（用户名）和**当前
+# checkout 在哪**，所以渲染必须由普通用户完成；而写入 /etc/sudoers.d 需要
+# root。把两件事拆开，才能先让人看清楚要装什么、再单独提权落盘（GUI 授权、
+# CI 产物比对、跨机器审计都走这条路）。
 #
 # 为什么需要它
 # ------------
@@ -23,11 +30,21 @@ TARGET="/etc/sudoers.d/flexclash"
 
 # 中文提示里 ${VAR} 必须带花括号：bash 会把中文当变量名的一部分。
 ACTION="install"
+RENDER_TO=""
 case "${1:-}" in
   --uninstall) ACTION="uninstall" ;;
   --check)     ACTION="check" ;;
+  --render)
+               ACTION="render"
+               # 缺参数时 $2 不存在，`set -u` 会让整段直接退出——先自己报错。
+               RENDER_TO="${2:-}"
+               if [ -z "$RENDER_TO" ]; then
+                 printf '用法：%s --render <输出文件>\n' "$0" >&2
+                 exit 2
+               fi
+               ;;
   "")          ;;
-  *) printf '未知参数：%s\n（支持 --uninstall / --check）\n' "$1" >&2; exit 2 ;;
+  *) printf '未知参数：%s\n（支持 --uninstall / --check / --render <file>）\n' "$1" >&2; exit 2 ;;
 esac
 
 USER_NAME="$(id -un)"
@@ -126,6 +143,16 @@ printf '语法校验通过：%s\n' "$CHECK_OUT"
 
 if [ "$ACTION" = "check" ]; then
   printf '\n--check 模式，未写入。如需安装请去掉 --check。\n'
+  exit 0
+fi
+
+if [ "$ACTION" = "render" ]; then
+  # 复制而非移动：`$RENDERED` 由 trap 负责清理，这里只交出一份等价拷贝。
+  # 保留 0440，安装时 `install -m 0440` 的目标权限与手装完全一致。
+  cp "$RENDERED" "$RENDER_TO"
+  chmod 0440 "$RENDER_TO"
+  printf '\n已渲染到 %s（未安装）。\n' "$RENDER_TO"
+  printf '安装（需 root）：sudo install -o root -g wheel -m 0440 %s %s\n' "$RENDER_TO" "$TARGET"
   exit 0
 fi
 
