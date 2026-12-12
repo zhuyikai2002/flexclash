@@ -201,7 +201,7 @@ pub fn reclaim_orphan_kernel() -> Option<String> {
     if !controller_served() {
         return None;
     }
-    match elevate::clear_stale_kernel(RECLAIM_BUDGET) {
+    match elevate::clear_stale_kernel_quiet(RECLAIM_BUDGET) {
         Ok(()) => Some(format!(
             "reclaimed a kernel left over from a previous session \
              ({RESERVED_CONTROLLER} was still bound)"
