@@ -7,7 +7,7 @@
 # Matrix:
 #   ubuntu-22.04   → x86_64-unknown-linux-gnu   .deb / .rpm / .AppImage
 #   windows-latest → x86_64-pc-windows-msvc      NSIS installer / MSI
-#   macos-14       → aarch64-apple-darwin        .dmg / .app (unsigned)
+#   macos-15       → aarch64-apple-darwin        .dmg / .app (unsigned)
 #
 # `tauri-apps/tauri-action@v0` runs the build, creates the Release for the tag,
 # and uploads every bundle it produced (plus the updater manifest). The Release
@@ -73,15 +73,18 @@ jobs:
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
             sidecar: windows
-          # macOS: `macos-14` is Apple Silicon (arm64), so `target` equals the
+          # macOS: `macos-15` is Apple Silicon (arm64), so `target` equals the
           # runner's host triple and no `--target` flag is needed -- `cargo
-          # build` writes straight to `target/release`. The bundle is NOT
+          # build` writes straight to `target/release`. `macos-14` is NOT an
+          # option: GitHub retired that image on 2026-11-02 and a job asking for
+          # it is cancelled before its first step ("the configuration
+          # 'macos-14-arm64-us-default' is not supported"). The bundle is NOT
           # signed or notarised (no Apple Developer ID is configured), so the
           # dmg only opens freely on the machine that built it; elsewhere
           # Gatekeeper needs a right-click "Open" or `xattr -d
           # com.apple.quarantine`. The updater artifact IS signed, with the
           # minisign key below -- those are two different signatures.
-          - platform: macos-14
+          - platform: macos-15
             target: aarch64-apple-darwin
             sidecar: macos
 
