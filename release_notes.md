@@ -1,52 +1,56 @@
-🚀 What's New in v0.6.6
+🚀 What's New in v0.6.7
 
-v0.6.5 修的是「更新装不上」。v0.6.6 修的是**两个每天都在发生、但一直被误判成「网络坏了」的问题**：开机就没网，以及 TUN 明明显示已启用、终端却完全不生效。
+v0.6.6 上线几小时内就被现场打脸：启用 TUN 直接弹「controller port 127.0.0.1:9091 is still in use」。这不是误报，而是**把界面报错修对了之后，底下两个更老的坑露了出来**——它们叠加起来的结果是「**开着 TUN 时应用被杀过一次，TUN 就永久无法再启用**」。
 
-一句话总结：**开机不能让用户先断网，TUN 开关不能说谎。**
+一句话总结：**允许进程被杀，不许状态死锁。**
 
-## 🔌 开机断网：一个「没人回收」的注册表值（首要根因）
+## 🧟 孤儿提权内核：一个设计上必然会出现的窟窿
 
-`ProxyEnable = 1` + `ProxyServer = 127.0.0.1:7897` 是**持久化**状态。只有正常关闭窗口时 `core::shutdown` 会把它还原，而**注销 / 关机 / 重启根本不发 `CloseRequested`**——进程被直接终止：
+TUN 内核必须 UAC 提权启动，而我们拿到的唯一「生杀大权」是 `ShellExecuteExW` 填回来的 `hProcess`。问题是：
 
-```
-ProxyEnable : 1
-ProxyServer : 127.0.0.1:7897     ← 没人监听这个端口
-```
+- **它活在这个进程的内存里**：进程一死（崩溃、任务管理器结束、更新重启），句柄随之消失；
+- **job object 也救不了**：`kill-on-close` 的作业对象无法把 UAC 跨越完整性级别拉起的子进程纳入（`sidecar::start` 里的 job 守卫对提权内核恒为 `false`，日志里那句 `not job-guarded (elevated or unavailable)` 就是它）。
 
-于是下一次开机，所有 WinINET 程序（Edge、Chrome、Steam、Outlook…）都指向一个死端口 → **整机断网**。而用户手动打开 FlexClash 时，界面如实读取注册表，于是显示「代理是开着的」——看起来像是应用自己偷偷开了代理，其实是上一个会话的残骸。
-
-- 新增 `core::selfheal`：**开机自愈**。启动第一步（早于前端任何一次读取）判断「`ProxyEnable=1` + 回环地址 + 该端口确实没人监听」，三条同时成立才判定为残留并关闭；**非回环地址（公司代理 / 局域网）绝不触碰**。
-- **退出路径全部收口**：`RunEvent::Exit` / `ExitRequested` / 窗口关闭 / **`WM_ENDSESSION` 子类化**（注销、关机最后一次机会）/ panic 钩子，统一走 `release_on_exit`。Release 构建是 `panic = "abort"`，不会 unwinding，所以 panic 钩子是唯一还能执行的代码。
-- 判断「是否残留」用的是一个非阻塞 TCP 连接：**活的端口 → 保留你的设置；死的回环端口 → 判定为残骸**，不会误关正在使用的代理。
-
-## 🕳️ TUN「显示已启用，终端却不生效」：三个连成一条的坑
-
-### 1. 非提权内核启动时还带着 `tun:` 块
-
-崩溃 / 强杀 / 提前回滚失败之后，`config.yaml` 里可能残留 `tun: enable: true`。而普通 sidecar 是 `asInvoker` 启动的，只有提权的 TUN 内核才能创建 WinTun 设备：
+于是提权内核成了孤儿，继续占着 `9091` / `7897`、继续持有 `flexclash-tun` 网卡。而新启动的 FlexClash 是 `asInvoker`：
 
 ```
-level=error msg="Start TUN listening error: configure tun interface: Access is denied."
+taskkill /IM mihomo*.exe /T /F      ← UIPI 直接拒绝
+拒绝访问
 ```
 
-内核照常服务 7897，但 **TUN 根本没建起来**——走系统代理的程序正常，终端 / WSL / 游戏这些不吃 WinINET 的程序全部直连。现在在**所有非 TUN 启动路径的唯一收口**（`sidecar::start`）里，拉起进程前检测并剥离残留 `tun:` 块，并把这件事写进内核日志。
+现场证据（真机）：
 
-### 2. 健康探测认错了进程
+```
+mihomo.exe  pid=32052  启动 19:35  父进程 30624（已死） ← 孤儿
+监听 9091 / 7897 —— 占用者 32052
+flexclash.exe pid=8720 启动 20:27  ← 新实例，从未拥有过它
+flexclash-tun  Status=Up           ← 它创建的，所以它是提权内核
+```
 
-TUN 启用后靠 `GET /version` 判断「内核健康」，但 **9091 上任何 mihomo 都会答 200**：上一个会话残留的提权内核、刚被杀还没死透的 sidecar、甚至另一个 Clash 客户端。于是新内核抢不到端口直接退出，探测却读到了旧进程的回应 → **界面显示「已启用」，实际没有任何流量被接管**。
+## 🎯 修复一：不再相信 `taskkill` 的退出码
 
-- 启动前先**回收端口**：只有能证明是「自己的」内核（本进程持有的进程句柄，或 `flexclash-tun` 网卡存在）才动手；不认识的占用者只报错、**绝不误杀第三方代理**。
-- 健康之后再加两道校验：**我们 spawn 的子进程是否还活着** + **Wintun 网卡与 `0.0.0.0/1` / `128.0.0.0/1` 分流路由是否真的出现**（3 秒内轮询）。缺失时不再假装成功，而是给出可执行的告警。
+旧代码在镜像名清扫后直接 `Ok(())`，所以日志写着 `Elevated kernel terminated`，而进程**根本没死**——「拒绝访问」和「没有匹配目标」是两件事，退出码却都不足以区分。
 
-### 3. 清理逻辑本身是错的，而且会误伤活着的隧道
+现在杀完立刻用 `tasklist` 扫**真实进程表**：仍存活的 `mihomo*.exe` 会被逐个报出 pid，并判定为**失败**，日志写明「higher integrity level — needs administrator rights」。杀不掉就说杀不掉。
 
-- `netsh interface delete interface` **这个子命令不存在**（Windows 11 实测 `找不到下列命令`），旧代码一直在调用它，失败还被静默吞掉——所以残留网卡从来没被清过。现在改为 `netsh interface set interface <name> admin=disable`（实测 `exit=0`）；禁用后的 Wintun 不承载任何流量，下次开 TUN 会复用同名设备。
-- 关闭 TUN 时，`TerminateProcess` 返回并不代表监听 socket 已经释放。现在**等端口真正释放**再清扫，避免 `route print` 扫不到 → 分流路由残留 → 关掉 TUN 反而断网。
-- 清扫增加硬保护：**只要还有内核在服务 9091，就不拆网卡和路由**——否则「修复」本身就是断网原因。
-- 改接口状态需要管理员，而应用是 `asInvoker`：失败现在如实上报（`needs admin?`），不再假装清理成功。
+## 🛡️ 修复二：卡住时升级一次 UAC，而不是让用户重装系统
+
+清扫没能释放端口时，`clear_stale_kernel` 现在会：
+
+1. 用 `ShellExecuteExW(runas)` 拉起**提权的** `taskkill /IM mihomo*.exe /T /F`（用户点一次「是」）；
+2. 再次验证 `9091` 是否真的释放，而不是假设成功；
+3. 仍然占用才报错，且文案直接给出可行路径（接受管理员提示 / 以管理员运行一次 / 退出别的 Clash 客户端）。
+
+没有这一步，上面那个孤儿就是一个**只能靠重启电脑**才能解除的死锁。
+
+## 🤫 修复三：开机路径永远不弹 UAC
+
+新增 `clear_stale_kernel_quiet`：启动自愈只**报告**残留（写进内核日志与 `last_error`），把提权留给下一次用户主动点 TUN。
+
+理由很直白：用户双击应用是为了「把网弄回来」，开机第一屏弹一个安全对话框是不可接受的。同理，**第三方 Clash/mihomo 的占用永远只报错、绝不误杀**——判断「是不是自己的内核」只认两条：本进程持有的句柄，或 `flexclash-tun` 网卡存在。
 
 ## 📝 其他
 
-- 版本号在 5 处（`package.json` / `package-lock.json` × 2 / `Cargo.toml` / `Cargo.lock` / `tauri.conf.json`）全部对齐 0.6.6。
-- 新增模块 `src-tauri/src/core/selfheal.rs`（开机自愈 + 统一退出释放 + 端口存活探测）。
-- `cargo check --lib --tests` 通过，`rustfmt --check` 干净；新增单测覆盖回环代理识别与 `tun_block_enabled`。
+- 版本号在 5 处（`package.json` / `package-lock.json` × 2 / `Cargo.toml` / `Cargo.lock` / `tauri.conf.json`）全部对齐 0.6.7。
+- 无 IPC 类型变更，`src/bindings.ts` 无需重新生成（CI bindings 漂移检查已通过）。
+- `cargo check --lib --tests` 通过，`rustfmt --check` 干净，CI 绿灯。

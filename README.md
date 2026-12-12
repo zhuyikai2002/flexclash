@@ -13,7 +13,7 @@
 [![Release](https://img.shields.io/github/v/release/zhuyikai2002/flexclash?include_prereleases&label=release)](https://github.com/zhuyikai2002/flexclash/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-0078D4?logo=windows&logoColor=white)](#平台支持)
-[![Version](https://img.shields.io/badge/release-v0.6.6-success)](https://github.com/zhuyikai2002/flexclash/releases)
+[![Version](https://img.shields.io/badge/release-v0.6.7-success)](https://github.com/zhuyikai2002/flexclash/releases)
 
 <strong>Web 前端打包 ~100 KB gzip · 待机 CPU 趋近 0% · 编译期类型强契约 · 0 警告 0 类型错误</strong>
 
@@ -31,7 +31,7 @@
 
 ### 为什么选择 FlexClash？
 
-| 痛点 | 传统方案 | FlexClash (v0.6.6) |
+| 痛点 | 传统方案 | FlexClash (v0.6.7) |
 |------|----------|-------------------|
 | 资源常驻 | Electron 内存 ≥ 300 MB，后台易 OOM | Tauri 架构，待机内存低，CPU 趋近 0.0% |
 | 系统代理 | 单一系统绑定，切换易断网 | WinINET / GNOME gsettings 双平台原子切换 |
@@ -78,6 +78,7 @@ FlexClash 采用现代深色 Fluent 玻璃设计语言，所有面板共享自�
 - **更新器不再自毁（v0.6.5 修复）**：应用内更新器此前无条件尝试覆盖 `/usr/bin/flexclash`——而该文件属 root，包管理器（pacman/dpkg/rpm）安装的用户必然失败；更糟的是它**先杀内核再装**，失败后不回滚，一次更新报错直接放大成整机 DNS 瘫痪。现在按 `APPIMAGE` 环境变量区分安装方式，包管理器安装改为展示升级指引而非必然失败的按钮，失败路径亦会复活内核
 - **开机不再断网（v0.6.6 修复）**：`ProxyEnable=1` 是持久化状态，而注销 / 关机 / 重启不发 `CloseRequested`，上一个会话的残骸让下次开机所有 WinINET 程序指向一个死端口——表现为「开机就没网，打开应用却发现代理是开着的」。现在启动第一步即**自愈**（`ProxyEnable=1` + 回环地址 + 端口无人监听三条同时成立才清理，非回环代理绝不触碰），并把退出释放扩到 `RunEvent::Exit(ed)` / `WM_ENDSESSION` / panic 钩子
 - **TUN 开关不再说谎（v0.6.6 修复）**：9091 上任何 mihomo 都能答 `/version`，于是残留内核 / 没死透的 sidecar 都能冒充「新内核健康」；再叠加非提权内核带着残留 `tun:` 块启动（`configure tun interface: Access is denied`），结果就是**界面显示已启用、终端却完全不走代理**。现在启动前回收端口（只回收能证明是自己的内核），健康后再校验子进程存活与 Wintun 网卡 + 分流路由是否真的存在
+- **提权内核不再能把自己锁死（v0.6.7 修复）**：TUN 内核由 UAC 拉起，**job object 无法覆盖它**，`hProcess` 又随应用进程一起消失——应用崩溃/被结束后它就成孤儿，继续占着 9091/7897，而 `asInvoker` 的 `taskkill` 会被 UIPI 拒绝。现在清扫结果**以真实进程表验证**（不再相信 `taskkill` 退出码），失败则升级一次 UAC 兜底（开机路径永不弹），彻底终止「开着 TUN 被杀过一次就永久无法再启用 TUN」的死锁
 - **默认端口独立**：采用混合代理端口 `7897`、REST 控制端口 `9091`，避免与常见客户端默认端口（7890/9090）产生冲突
 
 ### ⚡ 工业级坚固架构
@@ -258,6 +259,7 @@ makepkg -si
 | [v0.6.4](https://github.com/zhuyikai2002/flexclash/releases/tag/v0.6.4) | 2026-10-10 | 根因清理：TUN 关闭卡死连根拔起，内核升级至 Mihomo v1.19.32，界面版本号改由二进制回答 |
 | [v0.6.5](https://github.com/zhuyikai2002/flexclash/releases/tag/v0.6.5) | 2026-12-05 | 更新器不再自毁：包管理器安装拒绝自我替换、失败后复活内核、兜底清理不再误杀同名服务 |
 | [v0.6.6](https://github.com/zhuyikai2002/flexclash/releases/tag/v0.6.6) | 2026-12-12 | 开机自愈：不再留下一个没人监听的系统代理；TUN 不再「显示已启用却终端不生效」（端口回收 + 子进程存活 + 网卡/路由实证校验），清扫改用真实存在的 `netsh` 子命令 |
+| [v0.6.7](https://github.com/zhuyikai2002/flexclash/releases/tag/v0.6.7) | 2026-12-12 | 解除 TUN 死锁：孤儿提权内核不再既杀不掉又谎报已杀——杀完实测进程表，失败则升级一次 UAC 兜底（开机永不弹） |
 
 节奏上的三条观察：
 
@@ -266,6 +268,7 @@ makepkg -si
 - **09-19 → 10-10 三版全是修**：v0.6.2 纯 bugfix、v0.6.4 把 v0.6.3 的「按住症状」改成「拔掉根因」。
 - **10-10 → 12-05 修的是「修复路径本身」**：v0.6.5 修应用内更新器——它在包管理器安装的版本上注定失败，且失败时连坐杀掉内核，把一次更新报错放大成整机 DNS 瘫痪。
 - **12-05 → 12-12 修的是「状态残留」**：v0.6.6 处理两类跨进程生命周期残留——注册表里的系统代理开关、文件里的 `tun:` 块。共同点：它们都活过了进程，于是用户看到的是「应用自己开了代理」和「TUN 开着却不生效」。
+- **同日晚间三版收口**：v0.6.4 让清理真的能跑，v0.6.6 让状态不再游离于进程之外，v0.6.7 则接受一个事实——**进程总会死，所以任何「只能靠持有句柄才能回收」的资源都必须有提权兜底**。
 
 ## 构建发布
 
@@ -274,12 +277,12 @@ makepkg -si
 npm run tauri build
 ```
 
-### 产物参考 (v0.6.6)
+### 产物参考 (v0.6.7)
 
-- Windows NSIS 安装包：`src-tauri/target/release/bundle/nsis/FlexClash_0.6.6_x64-setup.exe`
-- Windows MSI 企业包：`src-tauri/target/release/bundle/msi/FlexClash_0.6.6_x64_en-US.msi`
-- Linux Debian 包：`src-tauri/target/release/bundle/deb/FlexClash_0.6.6_amd64.deb`
-- Linux AppImage：`src-tauri/target/release/bundle/appimage/FlexClash_0.6.6_amd64.AppImage`
+- Windows NSIS 安装包：`src-tauri/target/release/bundle/nsis/FlexClash_0.6.7_x64-setup.exe`
+- Windows MSI 企业包：`src-tauri/target/release/bundle/msi/FlexClash_0.6.7_x64_en-US.msi`
+- Linux Debian 包：`src-tauri/target/release/bundle/deb/FlexClash_0.6.7_amd64.deb`
+- Linux AppImage：`src-tauri/target/release/bundle/appimage/FlexClash_0.6.7_amd64.AppImage`
 
 > CI 门禁（`.github/workflows/ci.yml`，push/PR）：`cargo fmt`、`clippy -D warnings`、Rust 单测、bindings 漂移检查、`vue-tsc`。发布（`.github/workflows/release.yml`，`v*` tag）：Ubuntu-22.04 / Windows-latest 矩阵 + `tauri-action` 自动打包上传，含更新器 `latest.json`；Mihomo sidecar 由 `fetch-mihomo` composite action 按平台下载并做 sha256 校验。
 
