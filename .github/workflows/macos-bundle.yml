@@ -40,7 +40,11 @@ permissions:
 jobs:
   bundle:
     name: Bundle (macOS arm64, no release)
-    runs-on: macos-14
+    # `macos-14` was retired by GitHub on 2026-11-02: a job naming it is
+    # cancelled at queue time with "the configuration
+    # 'macos-14-arm64-us-default' is not supported". `macos-15` is the current
+    # Apple Silicon image.
+    runs-on: macos-15
     timeout-minutes: 60
 
     steps:
@@ -59,7 +63,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          # `macos-14` is Apple Silicon, so this matches the host; it is stated
+          # `macos-15` is Apple Silicon, so this matches the host; it is stated
           # explicitly for the same reason `release.yml` does it -- to document
           # the triple the bundle is produced for.
           targets: aarch64-apple-darwin
