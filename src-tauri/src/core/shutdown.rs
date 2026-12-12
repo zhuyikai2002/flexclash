@@ -105,33 +105,42 @@ fn install_window_close_hook<R: Runtime>(app: &AppHandle<R>) {
 
             // Real exit path.
             eprintln!("[shutdown] CloseRequested (real exit) — running cleanup");
-
-            // (1) Restore the system proxy FIRST.
-            if let Err(e) = proxy::disable_system_proxy() {
-                eprintln!("[shutdown] WARNING: failed to restore system proxy: {e}");
-            }
-
-            // (2) Graceful sidecar shutdown.
-            if let Some(state) = app_handle.try_state::<SidecarHandle>() {
-                let h = state.inner().clone();
-                if let Err(e) = h.try_kill() {
-                    eprintln!("[shutdown] sidecar kill failed: {e}");
-                }
-            }
-
-            // (3) Hard cleanup fallback.
-            sidecar::hard_cleanup();
-
-            // (4) Refresh the tray icon so the last visible state in
-            //     the system tray reflects "idle" (proxy restored,
-            //     sidecar gone, TUN also Off after the proxy restore
-            //     unless an elevated child is still around — in which
-            //     case update_tray_icon still picks the right state).
-            if let Err(e) = tray::update_tray_icon(&app_handle) {
-                eprintln!("[shutdown] final tray icon refresh failed: {e}");
-            }
+            perform_exit(&app_handle);
         }
     });
+}
+
+/// Everything a real exit has to do, in order.
+///
+/// Public because the tray's Quit item runs it directly instead of going
+/// through `Window::close()`: on macOS closing the last window does not quit
+/// the process, so relying on the close hook would leave a headless app in the
+/// menu bar. Both callers end up here, so the ordering below only has to be
+/// right once.
+pub fn perform_exit<R: Runtime>(app: &AppHandle<R>) {
+    // (1) Restore the system proxy FIRST.
+    if let Err(e) = proxy::disable_system_proxy() {
+        eprintln!("[shutdown] WARNING: failed to restore system proxy: {e}");
+    }
+
+    // (2) Graceful sidecar shutdown.
+    if let Some(state) = app.try_state::<SidecarHandle>() {
+        let h = state.inner().clone();
+        if let Err(e) = h.try_kill() {
+            eprintln!("[shutdown] sidecar kill failed: {e}");
+        }
+    }
+
+    // (3) Hard cleanup fallback.
+    sidecar::hard_cleanup();
+
+    // (4) Refresh the tray icon so the last visible state in the system tray
+    //     reflects "idle" (proxy restored, sidecar gone, TUN also Off after the
+    //     proxy restore unless an elevated child is still around — in which
+    //     case update_tray_icon still picks the right state).
+    if let Err(e) = tray::update_tray_icon(app) {
+        eprintln!("[shutdown] final tray icon refresh failed: {e}");
+    }
 }
 
 // ---------------------------------------------------------------------------
