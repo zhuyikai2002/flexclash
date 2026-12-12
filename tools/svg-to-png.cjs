@@ -11,6 +11,13 @@ const targets = [
   // Also generate @2x for high-DPI tray rendering (64x64)
   { svg: 'src-tauri/icons/tray-active.svg', png: 'src-tauri/icons/tray-active@2x.png', size: 64 },
   { svg: 'src-tauri/icons/tray-idle.svg',   png: 'src-tauri/icons/tray-idle@2x.png',   size: 64 },
+  // macOS menu-bar template icons. Only the alpha channel is used, and
+  // `tray-icon` scales the bitmap down to an 18 pt status item, so a single
+  // 64 px render is what Retina actually draws (18 pt x 2 = 36 px). No 32 px
+  // variant: nothing consumes it, and it would only be a second thing to keep
+  // in sync.
+  { svg: 'src-tauri/icons/tray-mac-active.svg', png: 'src-tauri/icons/tray-mac-active.png', size: 64 },
+  { svg: 'src-tauri/icons/tray-mac-idle.svg',   png: 'src-tauri/icons/tray-mac-idle.png',   size: 64 },
 ]
 
 for (const t of targets) {

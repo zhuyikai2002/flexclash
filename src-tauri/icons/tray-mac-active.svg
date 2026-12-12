@@ -1,0 +1,21 @@
+<!--
+  macOS menu-bar template icon — CONNECTED state.
+
+  Template images are rendered by AppKit as a mask: only the alpha channel
+  matters, the colour is ignored and the system recolours it for the light or
+  dark menu bar. So this file is deliberately pure black, and the eyes are
+  punched out of the body with `fill-rule="evenodd"` (drawn *on top* of the
+  body they would stay opaque and vanish).
+
+  Shape, not colour, carries the state: solid here, outline in
+  `tray-mac-idle.svg`. That is the convention macOS users expect from a
+  network status item, and it survives being tinted by the system.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <path fill="#000000" fill-rule="evenodd" d="
+    M 8 7 L 11 14 C 13 13.5, 19 13.5, 21 14 L 24 7
+    C 26 10, 26 15, 25 19 C 24 25, 20 27, 16 27
+    C 12 27, 8 25, 7 19 C 6 15, 6 10, 8 7 Z
+    M 10 18 A 2 2 0 1 0 14 18 A 2 2 0 1 0 10 18 Z
+    M 18 18 A 2 2 0 1 0 22 18 A 2 2 0 1 0 18 18 Z" />
+</svg>
