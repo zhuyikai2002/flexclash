@@ -842,7 +842,9 @@ mod platform {
         match child.try_wait() {
             Ok(Some(status)) => {
                 return Err(AppError::Tun(format!(
-                    "`sudo -n` refused to launch the TUN kernel (exit {status}).                      Grant passwordless sudo for the kernel, or run FlexClash once                      with administrator rights."
+                    "`sudo -n` refused to launch the TUN kernel (exit {status}). \
+                     Grant passwordless sudo for the kernel, or run FlexClash once \
+                     with administrator rights."
                 )));
             }
             Ok(None) => {}
@@ -1546,31 +1548,155 @@ pub fn tun_startup_hint<R: Runtime>(app: &AppHandle<R>) -> Option<String> {
     ))
 }
 
+/// Whether the installed `sudoers` rules cover the kernel path we resolved.
+///
+/// The two failure modes need opposite fixes, so they must not be collapsed
+/// into one "grant passwordless sudo" message:
+///
+/// * **Missing** — the rule set on disk was rendered for a *different*
+///   checkout or `.app` location. `sudoers` paths are matched literally, so
+///   moving the repo (this one was migrated off an external disk) silently
+///   invalidates every rule. Fix: re-render, never hand-edit.
+/// * **Covers** — the exact rule fires and the launch still failed, which
+///   points at something other than the rule: a deny earlier in the policy,
+///   a broken file mode, or the kernel itself exiting.
+///
+/// `Unknown` is a real answer, not a fallback: an unprobeable state must not
+/// be reported as either diagnosis, because both come with instructions the
+/// user would then carry out for nothing.
+#[cfg(target_os = "macos")]
+#[derive(Debug, PartialEq, Eq)]
+enum SudoersCoverage {
+    Covers,
+    Missing,
+    Unknown,
+}
+
+/// Turn a probe result into a diagnosis.
+///
+/// Split out as a pure function so the wording-critical decision is testable
+/// without a `sudo` of any kind — the interesting cases (a refusal phrased by
+/// sudo, a successful version print, an unrelated failure) are all just text.
+///
+/// `no tty present` is checked alongside `password is required` because sudo
+/// picks between those two phrasings depending on whether stdin is a terminal;
+/// treating only one of them as "the rule did not match" would make the
+/// diagnosis depend on how the app was launched.
+#[cfg(target_os = "macos")]
+fn classify_probe(success: bool, output: &str) -> SudoersCoverage {
+    if success {
+        return SudoersCoverage::Covers;
+    }
+    let text = output.to_ascii_lowercase();
+    if text.contains("password is required") || text.contains("no tty present") {
+        SudoersCoverage::Missing
+    } else {
+        SudoersCoverage::Unknown
+    }
+}
+
+/// Probe the one thing that actually matters: can this exact binary start as
+/// root without a password?
+///
+/// The probe is **the launch itself** (`sudo -n <kernel> -v`), not
+/// `sudo -l`. That distinction is load-bearing: `-l` is a pseudo-command that
+/// authenticates in its own right, so with only per-command `NOPASSWD` rules
+/// installed — exactly what this project ships — `sudo -l` still answers "a
+/// password is required" and would report a perfectly good rule as missing.
+/// Asking the kernel for its version goes through the same sudoers match the
+/// real TUN launch does, and `-v` exits immediately without touching the
+/// network, config or TUN device.
+///
+/// Bounded (`proc::run_with_timeout`): this runs on a failure path the user
+/// is waiting on, so a wedged `sudo` must degrade to `Unknown`, not hang the
+/// TUN state machine. Only ever called from `tun_startup_hint`.
+#[cfg(target_os = "macos")]
+fn installed_sudoers_grants(kernel: &Path) -> SudoersCoverage {
+    // Nothing to probe with a path that is not there (resolution failed, or a
+    // production bundle missing its sidecar): answer `Unknown` rather than
+    // blaming the rules for a missing binary.
+    if !kernel.is_file() {
+        return SudoersCoverage::Unknown;
+    }
+    let arg = kernel.to_string_lossy().into_owned();
+    let out = match crate::core::proc::run_with_timeout(
+        "sudo",
+        &["-n", &arg, "-v"],
+        Duration::from_secs(5),
+    ) {
+        Ok(o) => o,
+        Err(_) => return SudoersCoverage::Unknown,
+    };
+    if out.timed_out {
+        return SudoersCoverage::Unknown;
+    }
+    classify_probe(out.success, &format!("{}\n{}", out.stdout, out.stderr))
+}
+
 /// Friendly hint appended to TUN startup failures on macOS.
 ///
 /// macOS has no file capabilities, so the `setcap` hint Linux gets is
-/// useless here — the kernel genuinely needs root every launch. We hand
-/// over the exact `sudoers` line instead: it is the only supported way to
-/// let a GUI app run one specific binary as root without ever seeing the
-/// user's password.
+/// useless here — the kernel genuinely needs root every launch. This hands
+/// over the exact rules instead: it is the only supported way to let a GUI
+/// app run one specific binary as root without ever seeing the user's
+/// password.
 ///
-/// `NOPASSWD` scoped to the resolved kernel path (not a bare `sudoers`
-/// entry for the user) so a compromised FlexClash cannot inherit a
+/// Three things this hint has to get right, each learned from a real failure:
+///
+/// 1. **Diagnose before instructing.** Printed unconditionally, the old text
+///    told users with a perfectly good rule to reinstall it — useless when the
+///    real cause is a rule rendered for a path the repo no longer lives at.
+/// 2. **The `kill` rules are not optional.** They were missing from the old
+///    hint, and following it produced a TUN that could be enabled but not
+///    disabled: stopping signals a root-owned kernel, which re-prompts for a
+///    password the GUI cannot render.
+/// 3. **Point at the script.** Rules are rendered from
+///    `scripts/sudoers/flexclash` by `scripts/install-sudoers.sh`; copying
+///    lines by hand is how the paths drift in the first place.
+///
+/// `NOPASSWD` stays scoped to the kernel path plus `/bin/kill` (not a bare
+/// `sudoers` entry for the user) so a compromised FlexClash cannot inherit a
 /// general root shell.
 #[cfg(target_os = "macos")]
 pub fn tun_startup_hint<R: Runtime>(app: &AppHandle<R>) -> Option<String> {
-    let path = crate::core::sidecar::work_dir_for(app)
+    let resolved = crate::core::sidecar::work_dir_for(app)
         .ok()
-        .and_then(|work_dir| platform::resolve_mihomo_binary(app, &work_dir).ok())
+        .and_then(|work_dir| platform::resolve_mihomo_binary(app, &work_dir).ok());
+    let path = resolved
+        .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "<内核路径>".to_string());
     let user = whoami_short();
+
+    let diagnosis = match resolved.as_deref().map(installed_sudoers_grants) {
+        Some(SudoersCoverage::Covers) => format!(
+            "诊断：现有规则确实允许以免密方式启动 {path}（试跑内核 -v 成功），\
+             所以这次失败不是权限规则引起的——请看内核日志与控制器端口是否被占用。"
+        ),
+        Some(SudoersCoverage::Missing) => format!(
+            "诊断：已安装的 sudoers 规则并不包含当前内核路径 {path}。\
+             规则里的路径逐字匹配，仓库或 .app 位置一变旧规则就失效——\
+             需要重新渲染规则，不要手改路径。"
+        ),
+        _ => format!(
+            "诊断：无法判定现有规则是否覆盖 {path}（探测未成功）。\
+             若近期迁移过仓库或换过安装位置，直接按下面步骤重新渲染最省事。"
+        ),
+    };
+
     let hint = format!(
-        "macOS 开启 TUN 需要管理员权限。请执行一次：\n\
-         sudo visudo -f /etc/sudoers.d/flexclash\n\
-         内容为：\n\
+        "macOS 开启 TUN 需要管理员权限（内核必须以 root 运行）。\n\
+         {diagnosis}\n\
+         修复（只需一次）：\n\
+         1) 开发环境：仓库根目录执行 ./scripts/install-sudoers.sh\n\
+         该脚本按当前 checkout 路径渲染规则，可先用 --check 预览，\
+         装完用 ./scripts/verify-sudoers.sh 复核。\n\
+         2) 已安装的 .app：sudo visudo -f /etc/sudoers.d/flexclash，写入\n\
          {user} ALL=(root) NOPASSWD: {path}\n\
-         （该规则仅允许以 root 运行 FlexClash 内核，不授予其他提权能力）"
+         {user} ALL=(root) NOPASSWD: /bin/kill -TERM *\n\
+         {user} ALL=(root) NOPASSWD: /bin/kill -KILL *\n\
+         漏掉后两行会得到「能开不能关」：停止时要向 root 内核发信号，\
+         会重新索要密码。（只放行内核与停止信号，不授予通用提权）"
     );
     Some(hint)
 }
@@ -1708,5 +1834,45 @@ mod tests {
         let elapsed = start.elapsed();
         assert!(res.is_err(), "expected timeout, got Ok");
         assert!(elapsed < Duration::from_secs(2), "budget honored");
+    }
+
+    /// The refusal that means "your rules do not cover this path".
+    ///
+    /// Both phrasings are covered on purpose: sudo says "a password is
+    /// required" when it has no terminal and "no tty present" when it would
+    /// have to ask — the same situation, worded by two different code paths.
+    /// Recognising only one would make the diagnosis depend on how the app
+    /// was launched.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_password_refusal_means_the_rule_does_not_cover_this_path() {
+        assert_eq!(
+            classify_probe(false, "sudo: a password is required"),
+            SudoersCoverage::Missing
+        );
+        assert_eq!(
+            classify_probe(
+                false,
+                "sudo: no tty present and no askpass program specified"
+            ),
+            SudoersCoverage::Missing
+        );
+    }
+
+    /// A successful run is coverage, whatever it printed — and an unrelated
+    /// failure must stay undiagnosed rather than send the user off to
+    /// reinstall a rule that was never the problem.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_success_is_coverage_and_anything_else_is_unknown() {
+        assert_eq!(
+            classify_probe(true, "Mihomo Meta v1.19.32 darwin/arm64"),
+            SudoersCoverage::Covers
+        );
+        assert_eq!(
+            classify_probe(false, "sudo: unable to resolve host"),
+            SudoersCoverage::Unknown
+        );
+        assert_eq!(classify_probe(false, ""), SudoersCoverage::Unknown);
     }
 }
