@@ -848,7 +848,8 @@ export type SweepResult = {
 export type SweepResultFull = {
 	/**  How many routing-table entries were removed. */
 	deleted_routes: number,
-	/**  How many virtual NICs were neutralised (disabled) — 0 on non-Windows.
+	/**
+	 *  How many virtual NICs were neutralised (disabled) — 0 on non-Windows.
 	 * 
 	 *  Disabling, not deleting: `netsh interface delete interface` does not
 	 *  exist on Windows 11, and an administratively disabled Wintun adapter
