@@ -109,8 +109,9 @@ printf '\n\033[1m6. 当前环境提示\033[0m\n'
 if pgrep -f "bin/mihomo" >/dev/null 2>&1; then
   printf '  \033[33m!\033[0m 检测到其他 mihomo 实例在运行：\n'
   pgrep -fl mihomo | sed 's/^/      /'
-  printf '      注意：flexclash 的兜底路径 `pkill -9 -f mihomo` 会一并结束它。\n'
-  printf '      若该实例不属于 flexclash，请在开启 TUN 前先手动停掉。\n'
+  printf '      FlexClash 不会按进程名清扫（僵占内核只按 work_dir 精确定位后击杀），\n'
+  printf '      但两个 mihomo 抢同一组端口 / 同一份 198.18.0.0/15 路由时，TUN 一定起不来。\n'
+  printf '      若该实例不属于 FlexClash，请在开启 TUN 前先停掉。\n'
 else
   printf '  \033[32m✓\033[0m 无其他 mihomo 实例占用\n'
 fi
