@@ -171,7 +171,7 @@ graph TB
 | Windows 11 | ✅ 完整支持 | WinINET / 注册表原子操作 | 支持原生 Mica 背景 + Wintun |
 | Windows 10 | ✅ 完整支持 | WinINET / 注册表原子操作 | 支持 Acrylic 背景 + Wintun |
 | Linux (GNOME / WSL2 / Arch) | ✅ 完整支持 | gsettings 原生控制 | 平台条件编译，0 Error 构建；Arch/EndeavourOS 提供 PKGBUILD 一键安装 |
-| macOS | 🚧 开发中 | networksetup（已实现） | 系统代理三族读写 + 配置快照还原已落地；原生 Liquid Glass（macOS 26+）已接入；TUN 走 `sudo -n` 免密方案，待实机 TUN 验证与发布流水线 |
+| macOS | 🚧 开发中 | networksetup（已实现） | 系统代理三族读写 + 配置快照还原已落地；原生 Liquid Glass（macOS 26+）与菜单栏图标（模板图，随连接状态切换实心/空心）已接入；TUN 走 `sudo -n` 免密方案，待实机 TUN 验证与发布流水线 |
 
 ---
 

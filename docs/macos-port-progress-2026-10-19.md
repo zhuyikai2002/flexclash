@@ -21,6 +21,7 @@
 | 环境 | cargo 已写入 `~/.zprofile`（rustup env 脚本），登录 shell 可用 |
 | sudoers | 已安装 5 条免密规则（`pkill` 规则已移除，改为按 work_dir 精确击杀） |
 | 桌面快捷方式 | `mihomo 启停.command` 与 `mihomo 控制面板.command` 均已生成 |
+| **菜单栏图标** | **✅ 已接入** —— 模板图（实心/空心双态）、左键弹菜单、Quit 直连退出；启动日志 `[startup] tray installed`，新增 4 个图标产物单测 |
 
 **仍待实机验证**：TUN 启停 + utun 创建/清理 · 系统代理实机切换 ·
 Liquid Glass 的视觉观感（逻辑已生效，样式仍需肉眼确认）。
@@ -151,6 +152,30 @@ Linux `xdg-open`。新增 `safe_arg()` 只接受**存在的单个文件**并先 
 桌面已生成 `mihomo 启停.command` 与 `mihomo 控制面板.command`，
 另在 `~/Applications/` 放了 .app 版。
 
+### 9. macOS 菜单栏图标（本次涉及）
+
+`tray.rs` 原本只在 Windows 编译，macOS 上 `install()` 是空实现。现在两端共用
+同一套菜单与事件逻辑，差异点收敛成三处：
+
+| 维度 | Windows | macOS |
+|---|---|---|
+| 图标 | 彩色 PNG 32px（霓虹猫 / 石墨猫） | **模板图** 64px（实心 / 空心） |
+| 应用图标 | `set_icon` | `set_icon_with_as_template`（一次调用，避免闪烁） |
+| 左键 | 切换窗口显隐 | 打开菜单（`show_menu_on_left_click(true)`） |
+
+- **必须用模板图**：AppKit 只读 alpha 通道再按菜单栏深浅着色，彩色图会被压成
+  纯黑剪影。所以 macOS 状态只能靠**形状**区分：连接=实心猫身+挖空眼睛，断开=
+  空心轮廓+实心眼睛。两个 SVG 的注释里写明了这一点。
+- **眼睛用 `fill-rule="evenodd"` 挖出来**，叠在猫身上画是挖不动的。
+- **退出改成直连**：macOS 关掉最后一个窗口不会退出进程（Cocoa 惯例），原来的
+  "置 ExitFlag → `window.close()`" 会让清理跑完却留下一个无窗口的进程。现在
+  `-- 菜单 Quit` 直接调用新抽出的 `shutdown::perform_exit()` 再 `app.exit(0)`，
+  还原代理 → 杀 sidecar 的顺序只写一遍。
+- **`--silent` 隐藏窗口挪到平台无关分支**：自启参数在 macOS 上也生效，否则登录
+  自启会弹窗。
+- 新增 4 个单测锁住图标产物：尺寸（Win 32 / mac 64）、两态位图不同、模板图必须
+  纯黑+带透明、以及"实心/空心"的关键像素关系（猫身中心与眼睛的 alpha 互换）。
+
 ---
 
 ## 验证结果
@@ -178,14 +203,20 @@ Linux `xdg-open`。新增 `safe_arg()` 只接受**存在的单个文件**并先 
 2. **utun 设备创建与残留清理** — 停止 TUN 后确认接口消失、路由复原
 3. **Liquid Glass 实际视觉效果** — 需 `npm run dev` 肉眼确认壁纸是否真的透出
 4. **系统代理实机切换** — networksetup 路径只在代码层验证过
+5. **菜单栏图标观感** — 代码路径已验证（启动日志 `[startup] tray installed`，
+   模板图已按 AppKit 语义渲染预览），但菜单栏里的实际大小/着色/点击弹菜单
+   需要肉眼确认。本工具环境无录屏权限（`screencapture` 报
+   `could not create image from display`），System Events 也因辅助功能权限被拒，
+   所以这一步无法代为完成。
 
 ### 代码层面待改进（已知未做）
 
-1. **`pkill -9 -f mihomo` 兜底仍会误伤**本机 Homebrew 实例（pid 1657）。
-   应改为按二进制路径 / work_dir 精确匹配。此项属超出当前需求的行为变更，未擅自动。
-2. **macOS 托盘未实现** — `tray.rs` 的 `install()` 在非 Windows 上是空实现
-   （直接 `Ok(())`），即 macOS 上没有菜单栏图标
-3. 浏览器渲染截图未做（agent-browser 需下载 500MB Chromium），改用
+1. **macOS 菜单栏图标已实现**（见第 9 节），`install()` 不再是空实现。
+   仍未做的是**菜单项本身的能力对齐**：Windows 菜单有代理开关勾选态，
+   macOS 上勾选态依赖 `CheckMenuItem`，同样已生效；但 macOS 惯例还应提供
+   "跟随系统显示 dock 图标 / 仅菜单栏模式"（`ActivationPolicy::Accessory`），
+   这属于产品决策，未擅自加。
+2. 浏览器渲染截图未做（agent-browser 需下载 500MB Chromium），改用
    curl 验 DOM 结构 + node 抽纯函数测边界值代替
 
 ### 环境侧遗留
