@@ -700,7 +700,10 @@ pub fn query_system_proxy_status() -> Option<ProxyStatus> {
 // Tests — pure parsing, no networksetup invocation
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+// Every case in here is `target_os = "macos"`-gated (the parsing mirrors what
+// `networksetup` prints), so the module as a whole is gated too: on a Linux
+// host it would compile to nothing but an unused `use super::*`.
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 

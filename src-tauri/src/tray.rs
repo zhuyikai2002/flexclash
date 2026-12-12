@@ -315,6 +315,12 @@ pub fn install<R: tauri::Runtime>(_app: &AppHandle<R>) -> Result<(), AppError> {
     Ok(())
 }
 
+// Only the two desktop platforms have a tray, and this function calls
+// `icon_for` / `is_active`, which are gated to exactly those two. Without this
+// attribute the Linux build fails to *resolve* them (`E0425: cannot find
+// function is_active`) — `allow(dead_code)` at the module top cannot help,
+// because this is not a lint but a name-resolution error.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn install_impl(app: &AppHandle<Wry>) -> Result<(), AppError> {
     // Build the menu. The tray exists before the renderer has told us its
     // locale, so it starts in the i18n default (zh-CN); the renderer then
@@ -414,6 +420,7 @@ fn install_impl(app: &AppHandle<Wry>) -> Result<(), AppError> {
     Ok(())
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn handle_menu_event(app: &AppHandle<Wry>, event: MenuEvent) {
     match event.id().as_ref() {
         ID_SHOW => toggle_window_visibility(app),
@@ -471,6 +478,7 @@ fn handle_menu_event(app: &AppHandle<Wry>, event: MenuEvent) {
     }
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn handle_tray_event(app: AppHandle<Wry>, event: TrayIconEvent) {
     // macOS: the status item opens the menu on left click
     // (`show_menu_on_left_click(true)` above), so hiding the window on the same
@@ -496,6 +504,7 @@ fn handle_tray_event(app: AppHandle<Wry>, event: TrayIconEvent) {
     }
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn toggle_window_visibility(app: &AppHandle<Wry>) {
     if let Some(win) = app.get_webview_window("main") {
         if win.is_visible().unwrap_or(false) {
@@ -508,6 +517,7 @@ fn toggle_window_visibility(app: &AppHandle<Wry>) {
     }
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn subscribe_proxy_state(app: &AppHandle<Wry>) {
     let app_for_task = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -535,6 +545,7 @@ fn subscribe_proxy_state(app: &AppHandle<Wry>) {
     });
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn subscribe_tun_state(app: &AppHandle<Wry>) {
     let app_for_task = app.clone();
     tauri::async_runtime::spawn(async move {

@@ -128,3 +128,63 @@ jobs:
 
       - name: Frontend type-check
         run: npx vue-tsc --noEmit
+
+  # WHY A SECOND JOB EXISTS
+  # -----------------------
+  # The job above runs on Windows only, so a Linux-only name-resolution or cfg
+  # mistake is invisible until a release tag is pushed -- and by then the
+  # release is already public. That is exactly how v0.7.0 shipped with a failing
+  # Ubuntu row: `tray.rs::install_impl` called `is_active`/`icon_for`, which are
+  # `#[cfg(any(windows, macos))]`, and the Linux build stopped with
+  # `E0425: cannot find function is_active`. `-D warnings` does not catch it,
+  # because it is not a lint.
+  #
+  # Frontend checks are platform-agnostic and stay on the Windows job; this one
+  # is strictly "does the Rust crate compile and pass its tests off Windows".
+  linux:
+    name: Compile and test (Linux)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Tauri's Linux build needs WebKitGTK / AppIndicator / RSVG headers and
+      # OpenSSL; without them the sys crates fail in build.rs, not in our code,
+      # and the failure looks unrelated to the change under test.
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          cache-on-failure: true
+
+      # Same reason as the Windows job: `cargo` cannot even lint before the
+      # sidecar exists, because tauri-build resolves `externalBin` first.
+      - name: Fetch the mihomo sidecar
+        uses: ./.github/actions/fetch-mihomo
+        with:
+          platform: linux
+
+      - name: Clippy (warnings are errors)
+        working-directory: src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Rust unit tests
+        working-directory: src-tauri
+        run: cargo test --lib
