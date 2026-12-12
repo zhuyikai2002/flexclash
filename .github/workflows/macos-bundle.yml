@@ -1,0 +1,120 @@
+# ============================================================================
+# macos-bundle.yml — build and bundle the macOS app WITHOUT publishing.
+#
+# WHY THIS EXISTS
+# ---------------
+# `release.yml` is tag-driven, and a tag run publishes a real, non-draft
+# Release: the in-app updater polls `releases/latest/download/latest.json`, so a
+# release cannot be quietly undone. That makes "did the macOS row even build?"
+# an expensive question to answer by tagging.
+#
+# This workflow answers it for free. It runs the exact same macOS prerequisites
+# as the release matrix row -- clean checkout (which is what proves `icon.icns`
+# is really committed), pinned sidecar fetch with digest verification, signed
+# Tauri build -- and then uploads the bundles as workflow artifacts instead of
+# creating a Release.
+#
+# Run it before the first `v*` tag that includes macOS, and any time the bundle
+# configuration, icons, or sidecar pin change.
+#
+# WHAT IT DOES NOT DO
+# -------------------
+# * No Apple code signing / notarisation: the dmg is unsigned, so Gatekeeper
+#   blocks it on any machine but the builder. Adding a Developer ID is a
+#   separate change (`APPLE_CERTIFICATE`, `APPLE_ID`, notarisation step).
+# * No Release, no `latest.json`, no updater manifest -- `includeUpdaterJson`
+#   belongs to `tauri-action`, which this workflow deliberately does not use for
+#   publishing. It still signs the updater artifacts with the same minisign key
+#   the release does, because `createUpdaterArtifacts: true` in tauri.conf.json
+#   makes the key mandatory for the build itself.
+# ============================================================================
+
+name: macOS bundle check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    name: Bundle (macOS arm64, no release)
+    runs-on: macos-14
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          # `macos-14` is Apple Silicon, so this matches the host; it is stated
+          # explicitly for the same reason `release.yml` does it -- to document
+          # the triple the bundle is produced for.
+          targets: aarch64-apple-darwin
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          cache-on-failure: true
+
+      # Same composite action the release row uses, so the digest pin and the
+      # asset name are exercised, not re-implemented here.
+      - name: Fetch the mihomo sidecar
+        uses: ./.github/actions/fetch-mihomo
+        with:
+          platform: macos
+
+      - name: Build and bundle
+        env:
+          # `createUpdaterArtifacts: true` makes this key mandatory even for a
+          # plain build: tauri aborts without it rather than shipping unsigned
+          # updater artifacts.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: npm run tauri:build
+
+      # A green build is not proof that the bundle exists: the dmg step can be
+      # skipped by config and the job still exits 0. Assert the files first, so
+      # a silent "success with no installer" cannot slip through.
+      - name: Assert the bundles exist
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="src-tauri/target/release/bundle"
+          ls -R "$base" || true
+          dmg=$(find "$base/dmg" -name '*.dmg' | head -1)
+          app=$(find "$base/macos" -maxdepth 1 -name '*.app' | head -1)
+          upd=$(find "$base/macos" -name '*.app.tar.gz' | head -1)
+          for f in "$dmg" "$app" "$upd"; do
+            if [ -z "$f" ]; then
+              echo "::error::expected bundle missing under $base"
+              exit 1
+            fi
+          done
+          echo "dmg:  $dmg"
+          echo "app:  $app"
+          echo "upd:  $upd"
+
+      - name: Upload bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: flexclash-macos-arm64
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            src-tauri/target/release/bundle/dmg/*.dmg
+            src-tauri/target/release/bundle/macos/*.app.tar.gz
+            src-tauri/target/release/bundle/macos/*.app.tar.gz.sig

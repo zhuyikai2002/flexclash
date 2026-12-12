@@ -25,7 +25,7 @@
 # PLATFORMS
 # ---------
 # `platform` defaults to `windows` so the existing `ci.yml` call site keeps
-# working untouched; `release.yml` passes `linux` for the Ubuntu matrix row.
+# working untouched; `release.yml` passes `linux` / `macos` per matrix row.
 # ============================================================================
 
 name: Fetch the mihomo sidecar
@@ -36,7 +36,7 @@ description: >-
 
 inputs:
   platform:
-    description: '"windows" (default, used by ci.yml) or "linux".'
+    description: '"windows" (default, used by ci.yml), "linux", or "macos".'
     required: false
     default: windows
   version:
@@ -65,6 +65,25 @@ inputs:
     description: Expected sha256 of the *decompressed* Linux binary.
     required: false
     default: 3122d100e8177501776109f1a6253a694611627cf4d7c7ec82705855cf8626a8
+  # --- macOS -----------------------------------------------------------------
+  # Only the arm64 asset is pinned: the release runner is `macos-14` (Apple
+  # Silicon) and `macos-13` (x86_64) is on its way out. Adding an Intel row
+  # means adding `asset_darwin_amd64` + `sha256_darwin_amd64` and pointing the
+  # step at `mihomo-x86_64-apple-darwin`; nothing else changes.
+  asset_darwin:
+    description: >-
+      macOS release asset base name; the `.gz` is implied. Do NOT use the
+      `-go120/-go122/-go124` variants -- they are different builds with
+      different digests.
+    required: false
+    default: mihomo-darwin-arm64
+  sha256_darwin:
+    description: >-
+      Expected sha256 of the *decompressed* arm64 binary. Verified against the
+      asset published under v1.19.32 and cross-checked against the kernel the
+      development checkout runs (`src-tauri/binaries/mihomo-aarch64-apple-darwin`).
+    required: false
+    default: 94a386ec0149080deadd86b1f667363bde3c70f7489dba3258e52c56fc9a6d66
 
 runs:
   using: composite
@@ -148,6 +167,47 @@ runs:
 
         # Verify the *decompressed* bytes: gzip mtime/OS header bytes are not
         # stable, so the tarball's own digest would be a poor pin.
+        if [ "$hash" != "$MIHOMO_SHA256" ]; then
+          echo "::error::mihomo digest mismatch: expected $MIHOMO_SHA256, got $hash"
+          exit 1
+        fi
+        echo "sidecar digest verified"
+
+    - name: Download and verify (macOS)
+      if: inputs.platform == 'macos'
+      shell: bash
+      env:
+        MIHOMO_VERSION: ${{ inputs.version }}
+        MIHOMO_ASSET: ${{ inputs.asset_darwin }}
+        MIHOMO_SHA256: ${{ inputs.sha256_darwin }}
+      run: |
+        set -euo pipefail
+
+        gz="${MIHOMO_ASSET}-${MIHOMO_VERSION}.gz"
+        url="https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/${gz}"
+        # `bundle.externalBin` resolves to the target-triple name, so the file
+        # must be called exactly this or tauri-build fails with
+        # ResourcePathNotFound before any compilation happens.
+        dest="src-tauri/binaries/mihomo-aarch64-apple-darwin"
+
+        mkdir -p src-tauri/binaries
+
+        echo "downloading $url"
+        curl -fL --retry 3 --retry-delay 2 -o mihomo.gz "$url"
+
+        # Same shape as the Linux asset: a gzipped bare binary, no archive.
+        gunzip -c mihomo.gz > "$dest"
+        # The bundler copies this into `Contents/MacOS/` as the sidecar; without
+        # the exec bit the packaged app cannot launch it.
+        chmod 755 "$dest"
+
+        size=$(stat -f%z "$dest")
+        # macOS has no `sha256sum`; `shasum -a 256` is the portable spelling on
+        # the runner image.
+        hash=$(shasum -a 256 "$dest" | awk '{print $1}')
+        echo "sidecar: $dest ($size bytes)"
+        echo "sha256 : $hash"
+
         if [ "$hash" != "$MIHOMO_SHA256" ]; then
           echo "::error::mihomo digest mismatch: expected $MIHOMO_SHA256, got $hash"
           exit 1
