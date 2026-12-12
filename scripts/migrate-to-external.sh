@@ -38,7 +38,7 @@
 
 set -Eeuo pipefail
 
-SRC="${SRC:-/Users/rik/flexclash}"
+SRC="${SRC:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)}"
 
 die() { printf '\033[1;31m[错误]\033[0m %s\n' "$*" >&2; exit 1; }
 info() { printf '\033[0;36m[信息]\033[0m %s\n' "$*"; }

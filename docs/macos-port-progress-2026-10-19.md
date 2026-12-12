@@ -67,9 +67,9 @@ darwin-arm64 资产就位（`externalBin` 按目标三元组追加后缀，Intel
 
 磁盘从**仅剩 696 MiB** 恢复到 **41 GiB 可用**：
 
-- 项目迁至外置盘 `/Volumes/Untitled/flexclash`（2TB，**Case-sensitive APFS**——
+- 项目迁至外置盘（`/Volumes/<盘名>/flexclash`，2TB，**Case-sensitive APFS**——
   大小写敏感对 Rust/Node 工具链是必需的）
-- 清出原神 24G 容器残留（账号数据已独立备份到 `/Volumes/Untitled/_backup/`）
+- 清出原神 24G 容器残留（账号数据已独立备份到外置盘的 `_backup/`）
 - 清理可重建缓存约 10G（go-build 6.8G / JetBrains 索引 2.5G / target/debug 5.0G）
 
 迁移脚本在实跑中暴露两个 bug（均已修复）：`"$VAR紧跟中文"` 会被 bash 当成变量名
@@ -222,7 +222,7 @@ Linux `xdg-open`。新增 `safe_arg()` 只接受**存在的单个文件**并先 
 ### 环境侧遗留
 
 - `~/Library/Containers/com.tencent.xinWeChat` **约 23G**（微信数据，未动）
-- `/Users/rik/flexclash.migrating-backup` 目录已空（0B），可删
+- `~/flexclash.migrating-backup`（迁移时留下的临时备份目录）已空（0B），可删
 
 ### Git 提交建议
 
@@ -259,7 +259,7 @@ feat(scripts): mihomo 独立启停与控制面板          # scripts/ 全部
 |---|---|
 | 载体 | `/Library/LaunchDaemons/com.mihomo.daemon.plist`（root，`RunAtLoad` + `KeepAlive`） |
 | 程序 | `/opt/homebrew/bin/mihomo` v1.19.19（Homebrew，2026-01-28 安装） |
-| 配置 | `-d /Users/rik/.config/mihomo`（`mixed-port: 7890`、`external-controller: 0.0.0.0:9090`） |
+| 配置 | `-d ~/.config/mihomo`（`mixed-port: 7890`、`external-controller: 0.0.0.0:9090`） |
 | TUN | `tun.enable: true`，`stack: system`，`auto-route: true` → `utun0 = 198.18.0.1`，`1/2/4/8/16/32/64/128` 全部路由指向它 |
 
 它开机即起、被 `KeepAlive` 守住，所以「软件没开也在代理」的是它。

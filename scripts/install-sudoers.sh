@@ -50,17 +50,62 @@ if [ ! -f "$TEMPLATE" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 渲染：把 %USER% 换成真实登录名。
+# 渲染：把模板里的占位符换成真实值。
 #
-# 路径不能也用占位符——sudoers 的路径必须逐字匹配，而内核的真实位置取决于
-# externalBin 的 target triple（aarch64 / x86_64）和当前 checkout 路径。
-# 模板里已经写死了本机的三条实际路径，换机器时必须重新编辑。
+# sudoers 的路径必须逐字匹配，不能写通配符；但把某台机器的 checkout 路径
+# 写进仓库同样不行（换机器、换挂载点就失效，而且那属于把本机配置带进版本库）。
+# 所以路径在**安装时**算：内核文件名取自 externalBin 的 target triple
+# （aarch64 / x86_64），目录取自当前 checkout 的两种形态（真实路径 + 软链接
+# 路径），再加打包后的 .app 内 sidecar 路径。
 # ---------------------------------------------------------------------------
+
+# target triple：优先问 rustc（与 externalBin 命名一致），没有则按架构推断。
+detect_triple() {
+  local host=""
+  if command -v rustc >/dev/null 2>&1; then
+    host="$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')"
+  fi
+  if [ -z "$host" ]; then
+    case "$(uname -m)" in
+      arm64)  host="aarch64-apple-darwin" ;;
+      x86_64) host="x86_64-apple-darwin" ;;
+      *)      host="$(uname -m)-apple-darwin" ;;
+    esac
+  fi
+  printf '%s' "$host"
+}
+
+# sed 替换串里的 & | \ 需要转义，否则路径里的这些字符会被当成语法。
+sed_escape() { printf '%s' "$1" | sed 's/[&|\\]/\\&/g'; }
+
+TRIPLE="$(detect_triple)"
+REPO_REAL="$(cd "${TEMPLATE_DIR}/.." && pwd -P)"
+REPO_DEV="$(cd "${TEMPLATE_DIR}/.." && pwd -L)"
+KERNEL_NAME="mihomo-${TRIPLE}"
+KERNEL_DEV="${REPO_REAL}/src-tauri/binaries/${KERNEL_NAME}"
+KERNEL_DEV_ALT="${REPO_DEV}/src-tauri/binaries/${KERNEL_NAME}"
+KERNEL_APP="/Applications/FlexClash.app/Contents/MacOS/${KERNEL_NAME}"
+
+printf '内核 target triple：%s\n' "$TRIPLE"
+printf '开发态内核路径：%s\n' "$KERNEL_DEV"
+if [ ! -f "$KERNEL_DEV" ]; then
+  printf '注意：该文件当前不存在。规则仍会写入（打包后的 .app 路径可能才是你\n' >&2
+  printf '      实际在用的），但开发态 TUN 会因 "a password is required" 失败。\n' >&2
+  printf '      先把内核放到 src-tauri/binaries/ 再重跑本脚本即可。\n' >&2
+fi
+printf '\n'
+
 RENDERED="$(mktemp -t flexclash-sudoers)"
 # shellcheck disable=SC2064
 trap "rm -f '$RENDERED'" EXIT
 
-sed "s/%USER%/${USER_NAME}/g" "$TEMPLATE" >"$RENDERED"
+# 同一路径出现两次（checkout 本身不是软链接时 REPO_REAL == REPO_DEV）没有意义，
+# 用 awk 去重并保留顺序，避免渲染出两条一模一样的规则。
+sed -e "s|%USER%|$(sed_escape "$USER_NAME")|g" \
+    -e "s|%KERNEL_DEV%|$(sed_escape "$KERNEL_DEV")|g" \
+    -e "s|%KERNEL_DEV_ALT%|$(sed_escape "$KERNEL_DEV_ALT")|g" \
+    -e "s|%KERNEL_APP%|$(sed_escape "$KERNEL_APP")|g" \
+    "$TEMPLATE" | awk '!seen[$0]++' >"$RENDERED"
 chmod 0440 "$RENDERED"
 
 printf '即将安装以下规则到 %s：\n\n' "$TARGET"
