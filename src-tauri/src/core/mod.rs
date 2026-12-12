@@ -3,6 +3,7 @@ pub mod deadlink;
 pub mod elevate;
 pub mod geo_staging;
 pub mod geodata;
+pub mod glass;
 pub mod ingest;
 pub mod job_object;
 pub mod kernel_events;

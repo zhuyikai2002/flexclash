@@ -112,15 +112,34 @@ fn install_window_close_hook<R: Runtime>(app: &AppHandle<R>) {
             // ever sees a proxy on a closed port), then the elevated TUN kernel
             // retired, then the sidecar killed and hard-cleaned up. Idempotent
             // and bounded, so running it twice is harmless.
-            crate::core::selfheal::release_on_exit(&app_handle);
-
-            // Refresh the tray icon so the last visible state in the system
-            // tray reflects "idle".
-            if let Err(e) = tray::update_tray_icon(&app_handle) {
-                eprintln!("[shutdown] final tray icon refresh failed: {e}");
-            }
+            perform_exit(&app_handle);
         }
     });
+}
+
+/// Everything a real exit has to do, in order.
+///
+/// Public because the tray's Quit item runs it directly instead of going
+/// through `Window::close()`: on macOS closing the last window does not quit
+/// the process, so relying on the close hook would leave a headless app in the
+/// menu bar. Both callers end up here, so the ordering below only has to be
+/// right once.
+///
+/// The ordering itself lives in `selfheal::release_on_exit` (proxy restore →
+/// retire the elevated TUN kernel → sidecar kill → hard cleanup), shared with
+/// the Tauri `RunEvent::Exit` handler. Duplicating the sequence here is what
+/// previously let the two paths drift apart: an elevated kernel retired only on
+/// one of them keeps 9091/7897 forever.
+pub fn perform_exit<R: Runtime>(app: &AppHandle<R>) {
+    crate::core::selfheal::release_on_exit(app);
+
+    // Refresh the tray icon so the last visible state in the system tray
+    // reflects "idle" (proxy restored, sidecar gone, TUN also Off after the
+    // proxy restore unless an elevated child is still around — in which
+    // case update_tray_icon still picks the right state).
+    if let Err(e) = tray::update_tray_icon(app) {
+        eprintln!("[shutdown] final tray icon refresh failed: {e}");
+    }
 }
 
 // ---------------------------------------------------------------------------

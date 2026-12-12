@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mihomo 控制面板</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app">
+
+  <!-- ── 头部：状态灯 + 主开关 ───────────────────────────── -->
+  <header class="hdr">
+    <div class="hdr-l">
+      <span id="dot" class="dot off" title="内核状态"></span>
+      <div class="hdr-t">
+        <h1 id="state">检测中…</h1>
+        <p id="meta" class="meta">正在连接控制器…</p>
+      </div>
+    </div>
+    <button id="power" class="power" aria-label="启动或停止内核">
+      <span class="power-i"></span>
+      <span id="power-t">启动</span>
+    </button>
+  </header>
+
+  <!-- ── 提示条（僵占实例 / 控制器无响应等）───────────────── -->
+  <div id="note" class="note hidden"></div>
+
+  <!-- ── 速率卡 ──────────────────────────────────────────── -->
+  <section class="cards">
+    <div class="card">
+      <span class="card-l">下载</span>
+      <strong id="dn" class="card-v">0 B/s</strong>
+    </div>
+    <div class="card">
+      <span class="card-l">上传</span>
+      <strong id="up" class="card-v">0 B/s</strong>
+    </div>
+    <div class="card">
+      <span class="card-l">连接</span>
+      <strong id="cn" class="card-v">0</strong>
+    </div>
+    <div class="card">
+      <span class="card-l">内核</span>
+      <strong id="ver" class="card-v sm">—</strong>
+    </div>
+  </section>
+
+  <!-- ── 速率曲线 ────────────────────────────────────────── -->
+  <section class="panel">
+    <div class="panel-h">
+      <h2>实时速率</h2>
+      <div class="lg">
+        <span class="lg-i d"></span>下载
+        <span class="lg-i u"></span>上传
+      </div>
+    </div>
+    <canvas id="chart" class="chart"></canvas>
+  </section>
+
+  <!-- ── 模式切换 ────────────────────────────────────────── -->
+  <section class="panel">
+    <div class="panel-h"><h2>运行模式</h2></div>
+    <div class="seg" id="modes">
+      <button data-mode="rule"   class="on">规则</button>
+      <button data-mode="global">全局</button>
+      <button data-mode="direct">直连</button>
+    </div>
+  </section>
+
+  <!-- ── 代理组 ──────────────────────────────────────────── -->
+  <section class="panel">
+    <div class="panel-h">
+      <h2>代理组</h2>
+      <span id="pnote" class="meta"></span>
+    </div>
+    <div id="groups" class="groups"><p class="empty">加载中…</p></div>
+  </section>
+
+  <footer class="ftr">
+    <span id="conn">—</span>
+  </footer>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+<script src="app.js"></script>
+</body>
+</html>

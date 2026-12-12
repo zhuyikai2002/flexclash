@@ -200,15 +200,16 @@ export const commands = {
 	 *  `open_profile_in_editor` — Hand the on-disk yaml to whatever the
 	 *  user has registered for `.yaml` (Notepad, VS Code, etc.).  We use
 	 *  `ShellExecuteW` with the `edit` verb when the association supports
-	 *  it, falling back to the `open` verb.  No-op stub on non-Windows.
+	 *  it, falling back to the `open` verb.
 	 */
 	openProfileInEditor: (id: string) => typedError<null, AppError>(__TAURI_INVOKE("open_profile_in_editor", { id })),
 	/**
-	 *  `reveal_profile_file` — Open the profile's containing folder in
-	 *  Explorer with the file already selected. Implemented via the
-	 *  Win32 `SHOpenFolderAndSelectItems` shell API, which is exactly
-	 *  what `explorer.exe /select,"path"` does under the hood.  Stub on
-	 *  non-Windows: prints the parent dir to stderr.
+	 *  `reveal_profile_file` — Open the profile's containing folder in the
+	 *  system file manager with the file already selected.  Windows uses the
+	 *  Win32 `SHOpenFolderAndSelectItems` shell API, which is exactly what
+	 *  `explorer.exe /select,"path"` does under the hood; macOS uses
+	 *  `open -R` and Linux falls back to opening the parent directory
+	 *  (`xdg-open` has no selection concept).
 	 */
 	revealProfileFile: (id: string) => typedError<null, AppError>(__TAURI_INVOKE("reveal_profile_file", { id })),
 	/**

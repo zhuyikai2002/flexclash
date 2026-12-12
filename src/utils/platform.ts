@@ -31,3 +31,10 @@ export function detectPlatform(): DesktopPlatform {
 export function isLinux(): boolean {
   return detectPlatform() === 'linux'
 }
+
+/** True when running on macOS. Drives the platform-specific copy in the
+ *  autostart and TUN cards: `Wintun` / `UAC` / registry paths are simply
+ *  wrong there, and macOS uses `utun` + a LaunchAgent instead. */
+export function isMac(): boolean {
+  return detectPlatform() === 'macos'
+}

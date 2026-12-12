@@ -8,6 +8,13 @@
  *     reflects the full M9 state machine, not just a boolean
  *   - a "sweep" action button to clean residual routes after a hard
  *     crash / ungraceful shutdown
+ *
+ * Platform copy: the adapter is `Wintun` (Windows) / `utun` (macOS) / a
+ * Linux TUN device. macOS names its utun device at runtime, so the fixed
+ * `flexclash-tun` adapter name the kernel reports is meaningless there —
+ * showing it would claim an interface that does not exist. The sweep
+ * button is Windows-only (it exists to delete stale Wintun routes), so it
+ * is hidden elsewhere instead of offering a button that does nothing.
  */
 import { onMounted, computed } from 'vue'
 import {
@@ -16,10 +23,11 @@ import {
 } from 'lucide-vue-next'
 import { useTunStore } from '@/stores/tun'
 import { useI18n } from '@/composables/useI18n'
-import { isLinux } from '@/utils/platform'
+import { detectPlatform } from '@/utils/platform'
 
 const store = useTunStore()
 const { t } = useI18n()
+const platform = detectPlatform()
 
 onMounted(async () => {
   if (!store.initialised) {
@@ -32,13 +40,18 @@ const busy = computed(() => store.busy || store.isTransitioning)
 const errMsg = computed(() => store.lastError)
 const stateLabel = computed(() => store.stateLabel)
 const state = computed(() => store.state)
-const linux = isLinux()
-const tunDescription = computed(() =>
-  linux
+/** macOS reports a kernel-assigned utunN instead of a fixed adapter name. */
+const mac = platform === 'macos'
+const windows = platform === 'windows'
+const tunDescription = computed(() => {
+  if (mac) return t('dashboard.toggles.tun.description_macos')
+  return platform === 'linux'
     ? t('dashboard.toggles.tun.description_linux')
-    : t('dashboard.toggles.tun.description'),
+    : t('dashboard.toggles.tun.description')
+})
+const tunAdapterLabel = computed(() =>
+  platform === 'linux' ? 'Linux TUN' : 'Wintun',
 )
-const tunAdapterLabel = computed(() => (linux ? 'Linux TUN' : 'Wintun'))
 
 async function flip() {
   try { await store.toggle() } catch (e) { console.error('[tun] toggle failed', e) }
@@ -140,7 +153,14 @@ const accent = computed<'emerald' | 'amber' | 'sky'>(() => {
           class="mt-1 text-[11px] text-zinc-300"
         >
           <Shield class="inline h-3 w-3 mr-1 align-text-bottom text-emerald-400" />
-          {{ tunAdapterLabel }} <code class="font-mono text-zinc-400">{{ store.device }}</code> active
+          <!-- macOS: the utun device name is assigned by the kernel and
+               changes every launch, so the fixed `flexclash-tun` name the
+               Rust status carries is not a real interface. Show what is
+               true instead of a name the user cannot find in `ifconfig`. -->
+          <template v-if="mac">{{ t('dashboard.toggles.tun.active_macos') }}</template>
+          <template v-else>
+            {{ tunAdapterLabel }} <code class="font-mono text-zinc-400">{{ store.device }}</code> active
+          </template>
         </p>
         <p
           v-else
@@ -174,8 +194,10 @@ const accent = computed<'emerald' | 'amber' | 'sky'>(() => {
       {{ errMsg }}
     </p>
 
-    <!-- Sweep action -->
-    <div class="relative mt-3 flex items-center gap-2">
+    <!-- Sweep action — Windows only: residual TUN routes / stale Wintun
+         adapters are a Windows concept, and the command is a no-op
+         elsewhere, so the button is not shown there. -->
+    <div v-if="windows" class="relative mt-3 flex items-center gap-2">
       <button
         type="button"
         class="inline-flex items-center gap-1.5 rounded-lg border border-white/5 bg-white/[0.04] px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-white/[0.08] hover:border-white/10 disabled:opacity-50 transition-colors"

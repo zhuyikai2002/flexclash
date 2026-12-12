@@ -115,6 +115,16 @@ pub fn run() {
             // here on — emitting before this runs would panic on a name lookup.
             builder.mount_events(app);
 
+            // macOS 26 Liquid Glass. Must run before the first paint, and on
+            // the main thread (which `setup` is), because the library inserts
+            // an NSGlassEffectView into the window's view hierarchy.
+            //
+            // Deliberately first and non-fatal: a missing material is a
+            // cosmetic regression, so it must never stop the rest of startup
+            // (event registry, kernel supervisor, geo scheduler) from running.
+            let glass = crate::core::glass::install(app.handle());
+            eprintln!("[startup] {}", glass.describe());
+
             let handle = app.handle().clone();
             crate::core::shutdown::install(&handle);
             // M9: hand the AppHandle to the elevate module so the
@@ -298,9 +308,17 @@ pub fn run() {
                 if let Ok(hwnd) = win.hwnd() {
                     crate::core::uipi::relax_drag_drop_for_window(hwnd.0 as isize);
                 }
+            }
 
-                // Silent boot: keep window hidden, only tray is visible.
-                if silent {
+            // Silent boot: keep the window hidden, only the tray is visible.
+            //
+            // Deliberately outside the Windows block above: the autostart entry
+            // launches with `--silent` on every platform, and a login-time
+            // launch that pops a window is a bug, not a nicety. This only works
+            // because the tray is now installed on macOS too — otherwise a
+            // silent start there would leave the user with no UI at all.
+            if silent {
+                if let Some(win) = handle.get_webview_window("main") {
                     eprintln!("[startup] --silent detected, hiding main window");
                     let _ = win.hide();
                 }
@@ -315,11 +333,19 @@ pub fn run() {
                 eprintln!("[startup] route sweep reported failure (ok=false)");
             }
 
-            #[cfg(target_os = "windows")]
+            // A failure here is logged, not fatal: a visible main window still
+            // works, and the tray is load-bearing only once that window is
+            // hidden.
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             {
                 let handle = app.handle();
-                if let Err(e) = crate::tray::install(handle) {
-                    eprintln!("[startup] tray install failed: {e}");
+                // Logged to stderr, not only to the renderer's kernel log: on
+                // macOS the tray is the app's only remaining surface once the
+                // window is hidden, so "did it install?" has to be answerable
+                // from a terminal.
+                match crate::tray::install(handle) {
+                    Ok(()) => eprintln!("[startup] tray installed"),
+                    Err(e) => eprintln!("[startup] tray install failed: {e}"),
                 }
             }
             Ok(())
