@@ -1,59 +1,52 @@
-🚀 What's New in v0.6.5
+🚀 What's New in v0.6.6
 
-v0.6.4 让 TUN 关得掉、进程杀得死。v0.6.5 修的是**另一个把用户坑得更隐蔽的方向**：应用内「检查更新」在包管理器安装的版本上注定失败，而且失败时顺手把内核杀了——用户看到的却不是更新报错，而是**整个代理瘫掉、DNS 解析全部失败**。
+v0.6.5 修的是「更新装不上」。v0.6.6 修的是**两个每天都在发生、但一直被误判成「网络坏了」的问题**：开机就没网，以及 TUN 明明显示已启用、终端却完全不生效。
 
-一句话总结：**装不上就直说装不上，别再顺手拆掉用户正在用的网络。**
+一句话总结：**开机不能让用户先断网，TUN 开关不能说谎。**
 
-## 🔒 包管理器安装不再尝试自我替换（首要根因）
+## 🔌 开机断网：一个「没人回收」的注册表值（首要根因）
 
-从 Arch（`flexclash-bin`）、Debian（`.deb`）、Fedora（`.rpm`）安装的用户，可执行文件位于 `/usr/bin/flexclash`，**属主是 root**。而应用内更新器下载的是 AppImage（约 104 MB），并试图用 `Update::install` **直接覆盖那个 root 拥有的文件**：
-
-```
-install failed: Permission denied (os error 13)
-```
-
-这不是用户操作错误，而是**「包管理器安装」与「应用内自更新」天生互斥**——文件所有权在系统，不在应用。
-
-- 新增 `UpdateMode`（`selfUpdate` / `systemManaged`），由 AppImage 运行时导出的 `APPIMAGE` 环境变量判定——这是**唯一**「应用自己拥有该可执行文件」的布局。
-- 新增 `update_mode` 命令暴露给前端；**Windows 恒为 `selfUpdate`**（NSIS/MSI 装进用户目录，应用本就拥有它），因此 Windows 行为完全不变。
-- 设置页与更新弹窗在 `systemManaged` 下**不再给出注定失败的按钮**，改为直接展示升级路径（`yay -Syu flexclash-bin`），并说明「请通过包管理器升级后重启」。
-- 冷启动的「发现新版本」提示对这类安装**不再弹出**——它只会引导用户走进死路。
-
-## 💀 安装失败不再连坐内核（危害更大的连带 bug）
-
-这是本版真正要紧的一条。`install_update` 的执行顺序是：
+`ProxyEnable = 1` + `ProxyServer = 127.0.0.1:7897` 是**持久化**状态。只有正常关闭窗口时 `core::shutdown` 会把它还原，而**注销 / 关机 / 重启根本不发 `CloseRequested`**——进程被直接终止：
 
 ```
-1. 关闭系统代理
-2. 停止 sidecar        ← mihomo 被杀
-3. hard_cleanup()      ← pkill -9
-4. update.install()    ← 在这里失败
+ProxyEnable : 1
+ProxyServer : 127.0.0.1:7897     ← 没人监听这个端口
 ```
 
-**第 4 步失败后没有任何回滚**。日志证据：`[sidecar] mihomo exited (code=None, signal=Some(9))`。于是：内核没了 → 7897/9091 无监听 → 所有 DNS 与代理请求失败 → 用户以为是 DNS 配置坏了，去改 DNS 配置（**这完全不解决问题**）。
+于是下一次开机，所有 WinINET 程序（Edge、Chrome、Steam、Outlook…）都指向一个死端口 → **整机断网**。而用户手动打开 FlexClash 时，界面如实读取注册表，于是显示「代理是开着的」——看起来像是应用自己偷偷开了代理，其实是上一个会话的残骸。
 
-- 现在 `systemManaged` 的拒绝发生在**第 1 步之前**，内核完全不受影响，并丢弃已下载的字节以杜绝重试重蹈覆辙。
-- 即便在合法自更新路径上仍可能失败（磁盘满、只读文件系统），现在会调用 `revive_sidecar()` 用**当前二进制**把内核拉回来——新版本本就没写到磁盘，恢复旧版正是期望行为。
-- 错误文案从裸的 `Permission denied` 改为明确指引：*这个版本由系统包管理器安装，无法自我更新，请通过它升级（例如 `yay -Syu flexclash-bin`）后重启 FlexClash*。
+- 新增 `core::selfheal`：**开机自愈**。启动第一步（早于前端任何一次读取）判断「`ProxyEnable=1` + 回环地址 + 该端口确实没人监听」，三条同时成立才判定为残留并关闭；**非回环地址（公司代理 / 局域网）绝不触碰**。
+- **退出路径全部收口**：`RunEvent::Exit` / `ExitRequested` / 窗口关闭 / **`WM_ENDSESSION` 子类化**（注销、关机最后一次机会）/ panic 钩子，统一走 `release_on_exit`。Release 构建是 `panic = "abort"`，不会 unwinding，所以 panic 钩子是唯一还能执行的代码。
+- 判断「是否残留」用的是一个非阻塞 TCP 连接：**活的端口 → 保留你的设置；死的回环端口 → 判定为残骸**，不会误关正在使用的代理。
 
-## 🔪 `hard_cleanup` 不再误杀系统上的同名服务
+## 🕳️ TUN「显示已启用，终端却不生效」：三个连成一条的坑
 
-Linux/macOS 的兜底清理用的是：
+### 1. 非提权内核启动时还带着 `tun:` 块
 
-```bash
-pkill -9 -f mihomo
+崩溃 / 强杀 / 提前回滚失败之后，`config.yaml` 里可能残留 `tun: enable: true`。而普通 sidecar 是 `asInvoker` 启动的，只有提权的 TUN 内核才能创建 WinTun 设备：
+
+```
+level=error msg="Start TUN listening error: configure tun interface: Access is denied."
 ```
 
-这个模式匹配**任何命令行里含 mihomo 的进程**。若用户同时跑着一个独立管理的系统服务（典型如 `/usr/local/bin/mihomo -d /etc/mihomo`，systemd 托管、占着 7890/9090），FlexClash 退出时会**把它一并 SIGKILL**——用户的流量在不知情的情况下换了守护进程，且该服务不会自动重启。
+内核照常服务 7897，但 **TUN 根本没建起来**——走系统代理的程序正常，终端 / WSL / 游戏这些不吃 WinINET 的程序全部直连。现在在**所有非 TUN 启动路径的唯一收口**（`sidecar::start`）里，拉起进程前检测并剥离残留 `tun:` 块，并把这件事写进内核日志。
 
-现在收窄为 `-f /com.flexclash.app/mihomo`：sidecar 恒以 `-d <app data>/mihomo` 启动，锚定该路径片段即可精确命中自己的进程。同时保留 v0.6.4 引入的 `run_with_timeout` 有界预算，不会让清理阶段卡住关闭流程。
+### 2. 健康探测认错了进程
 
-## 🧹 顺带修掉一个会红的 CI 检查
+TUN 启用后靠 `GET /version` 判断「内核健康」，但 **9091 上任何 mihomo 都会答 200**：上一个会话残留的提权内核、刚被杀还没死透的 sidecar、甚至另一个 Clash 客户端。于是新内核抢不到端口直接退出，探测却读到了旧进程的回应 → **界面显示「已启用」，实际没有任何流量被接管**。
 
-`route_guard.rs` 里的 `use std::time::Duration` 只被 `#[cfg(target_os = "windows")]` 的 `SWEEP_TIMEOUT` 使用，非 Windows 构建即成为未使用导入，在 `clippy -D warnings` 下直接失败。已加条件编译。
+- 启动前先**回收端口**：只有能证明是「自己的」内核（本进程持有的进程句柄，或 `flexclash-tun` 网卡存在）才动手；不认识的占用者只报错、**绝不误杀第三方代理**。
+- 健康之后再加两道校验：**我们 spawn 的子进程是否还活着** + **Wintun 网卡与 `0.0.0.0/1` / `128.0.0.0/1` 分流路由是否真的出现**（3 秒内轮询）。缺失时不再假装成功，而是给出可执行的告警。
+
+### 3. 清理逻辑本身是错的，而且会误伤活着的隧道
+
+- `netsh interface delete interface` **这个子命令不存在**（Windows 11 实测 `找不到下列命令`），旧代码一直在调用它，失败还被静默吞掉——所以残留网卡从来没被清过。现在改为 `netsh interface set interface <name> admin=disable`（实测 `exit=0`）；禁用后的 Wintun 不承载任何流量，下次开 TUN 会复用同名设备。
+- 关闭 TUN 时，`TerminateProcess` 返回并不代表监听 socket 已经释放。现在**等端口真正释放**再清扫，避免 `route print` 扫不到 → 分流路由残留 → 关掉 TUN 反而断网。
+- 清扫增加硬保护：**只要还有内核在服务 9091，就不拆网卡和路由**——否则「修复」本身就是断网原因。
+- 改接口状态需要管理员，而应用是 `asInvoker`：失败现在如实上报（`needs admin?`），不再假装清理成功。
 
 ## 📝 其他
 
-- 版本号在 5 处（`package.json` / `package-lock.json` × 2 / `Cargo.toml` / `Cargo.lock` / `tauri.conf.json`）全部对齐 0.6.5。
-- 新增中英文文案：`updater.system_managed` / `updater.system_managed_hint` / `updater.system_managed_cmd`。
-- 全部既有测试通过（186 + 12 + 4），`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`vue-tsc` 均干净。
+- 版本号在 5 处（`package.json` / `package-lock.json` × 2 / `Cargo.toml` / `Cargo.lock` / `tauri.conf.json`）全部对齐 0.6.6。
+- 新增模块 `src-tauri/src/core/selfheal.rs`（开机自愈 + 统一退出释放 + 端口存活探测）。
+- `cargo check --lib --tests` 通过，`rustfmt --check` 干净；新增单测覆盖回环代理识别与 `tun_block_enabled`。
