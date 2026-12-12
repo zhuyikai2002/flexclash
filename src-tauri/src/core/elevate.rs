@@ -150,7 +150,7 @@ mod platform {
     use std::process::Command;
 
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows::Win32::System::Threading::{
         GetExitCodeProcess, GetProcessId, TerminateProcess, WaitForSingleObject,
     };
@@ -588,6 +588,24 @@ mod platform {
         }
         killed
     }
+
+    /// Is the process behind `handle` still running?
+    ///
+    /// `WaitForSingleObject(h, 0)` is the non-blocking form: `WAIT_TIMEOUT`
+    /// means "still running", `WAIT_OBJECT_0` means "already exited".
+    /// Without a handle there is nothing to ask about, and an unverifiable
+    /// child must not be reported alive.
+    pub(super) fn proc_alive(handle: Option<ProcHandle>, pid: u32) -> bool {
+        let Some(h) = handle else {
+            let _ = pid;
+            return false;
+        };
+        if h.is_invalid() {
+            return false;
+        }
+        // SAFETY: `h` is a live handle we own; a zero timeout cannot block.
+        unsafe { WaitForSingleObject(h, 0) == WAIT_TIMEOUT }
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -813,6 +831,14 @@ mod platform {
         Ok(())
     }
 
+    /// Linux/macOS carry no OS handle (the `Child` lives in the registry), so
+    /// liveness is taken from the registry entry itself: a kernel that is half
+    /// way through being stopped is still "there" as far as this predicate is
+    /// concerned, and `graceful_stop` clears the registry when it is gone.
+    pub(super) fn proc_alive(_handle: Option<ProcHandle>, pid: u32) -> bool {
+        pid != 0
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn runas_exec_wait(_binary: &Path, _args: &str) -> Result<i32> {
         Err(AppError::Elevation(
@@ -867,6 +893,81 @@ pub fn stop_elevated_mihomo() -> Result<()> {
         Some(child) => platform::graceful_stop(child.pid, child.child, child.handle.map(|h| h.0)),
         None => platform::graceful_stop(0, None, None),
     }
+}
+
+/// Is the elevated kernel we spawned still running?
+///
+/// The TUN state machine cannot answer "is TUN up?" from the controller port:
+/// `/version` is served by *any* mihomo on 9091 — the plain sidecar, an orphan
+/// from a previous session, or a kernel that just lost a port race. A dead
+/// child plus a live `/version` is exactly how a broken TUN was reported as
+/// healthy, so the spawn result is checked directly.
+///
+/// `false` when nothing was spawned in this process (including after a
+/// successful stop, which clears the registry).
+pub fn elevated_kernel_alive() -> bool {
+    let guard = registry().lock().expect("elevated registry poisoned");
+    match guard.as_ref() {
+        Some(child) => platform::proc_alive(child.handle.as_ref().map(|h| h.0), child.pid),
+        None => false,
+    }
+}
+
+/// Make sure nothing else owns the controller port before we launch TUN.
+///
+/// `enable()` used to spawn the elevated kernel unconditionally. If an earlier
+/// session's kernel was still holding 9091 (the elevated child is *not* in the
+/// job object, so a crash or a force-kill leaves it behind), the new child lost
+/// the port race and exited, while `wait_until_healthy` happily saw the **old**
+/// kernel's `/version` answer and declared TUN on. The result: the UI says on,
+/// the terminal goes direct, and `tun:` is never actually created.
+///
+/// So: reclaim the port first, and refuse to continue if that is impossible —
+/// a loud, actionable failure beats a silent lie. Only a kernel that is
+/// provably ours is stopped (see the ownership guard in the body).
+pub fn clear_stale_kernel(budget: Duration) -> Result<()> {
+    if !crate::core::selfheal::controller_served() {
+        return Ok(());
+    }
+
+    // Only ever reclaim something that is provably ours:
+    //   * we spawned it in this process (`elevated_kernel_alive`), or
+    //   * it owns the `flexclash-tun` adapter (a name nobody else uses).
+    //
+    // The `taskkill /IM mihomo*.exe` fallback below is an image-name sweep, and
+    // mihomo is also the kernel of *other* Clash clients. Killing a third-party
+    // proxy the user is happily running would be far worse than refusing to
+    // start TUN, so an unidentifiable occupant is reported instead of killed.
+    let ours = elevated_kernel_alive() || crate::core::route_guard::tun_artifacts().adapter;
+    if !ours {
+        return Err(AppError::Tun(format!(
+            "{RESERVED_CONTROLLER} is in use by another program (not this app's kernel). \
+             Quit the other Clash/mihomo client, or change its controller port, then \
+             enable TUN again."
+        )));
+    }
+
+    lifecycle("Controller port is owned by our kernel — reclaiming before TUN launch");
+    let stop = stop_elevated_mihomo();
+
+    let deadline = Instant::now() + budget;
+    while Instant::now() < deadline {
+        if !crate::core::selfheal::controller_served() {
+            lifecycle("Stale kernel released the controller port");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let reason = match stop {
+        Ok(()) => "the owning process did not release it".to_string(),
+        Err(e) => format!("stopping it failed: {e}"),
+    };
+    Err(AppError::Tun(format!(
+        "controller port {RESERVED_CONTROLLER} is still in use and {reason}. \
+         Quit any other mihomo/Clash client (or run FlexClash once as \
+         administrator to clear an elevated leftover), then enable TUN again."
+    )))
 }
 
 /// Friendly hint appended to TUN startup failures on Linux.

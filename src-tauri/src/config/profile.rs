@@ -719,6 +719,27 @@ pub fn toggle_tun_block(
         .map_err(|e| AppError::Config(format!("serialise tun-patched yaml: {e}")))
 }
 
+/// Pure function: is a `tun:` block present **and** switched on in `yaml`?
+///
+/// Used by the non-elevated sidecar start path to detect a leftover TUN block:
+/// only the UAC-elevated kernel may bring WinTun up, so a regular kernel that
+/// boots from a config carrying `tun: enable: true` logs
+/// `Start TUN listening error: configure tun interface: Access is denied.` and
+/// then serves the host with **no TUN at all** — while the file on disk claims
+/// TUN is enabled. That is the exact shape of "TUN 显示开着，但终端不走代理".
+///
+/// Unparseable YAML reports `false`: this is a read-only probe, and the caller
+/// must never rewrite a config it cannot understand.
+pub fn tun_block_enabled(yaml: &str) -> bool {
+    let Ok(root) = serde_yaml::from_str::<serde_yaml::Value>(yaml) else {
+        return false;
+    };
+    root.get("tun")
+        .and_then(|t| t.get("enable"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
 fn insert_str_map(m: &mut serde_yaml::Mapping, k: &str, v: &str) {
     m.insert(
         serde_yaml::Value::String(k.into()),

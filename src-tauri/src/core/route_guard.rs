@@ -30,8 +30,8 @@ use std::time::Duration;
 /// Budget for every external helper the sweep shells out to.
 ///
 /// The sweep runs inside the TUN transition, so an unbounded helper here is
-/// what used to freeze the whole app: `netsh interface delete interface`
-/// blocks indefinitely when the adapter is still owned by a live process.
+/// what used to freeze the whole app: `netsh interface set interface` blocks
+/// indefinitely when the adapter is still owned by a live process.
 /// Five seconds is far beyond any healthy `route`/`netsh` round-trip.
 #[cfg(target_os = "windows")]
 const SWEEP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -49,7 +49,13 @@ const SWEEP_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct SweepResultFull {
     /// How many routing-table entries were removed.
     pub deleted_routes: u32,
-    /// How many virtual NICs were removed (0 on non-Windows).
+    /// How many virtual NICs were neutralised (disabled) — 0 on non-Windows.
+    ///
+    /// Disabling, not deleting: `netsh interface delete interface` does not
+    /// exist on Windows 11, and an administratively disabled Wintun adapter
+    /// takes no traffic and is reused by the next TUN session. The count is
+    /// therefore "sweeps that had to touch the adapter", and is idempotent —
+    /// re-running the sweep reports the same single adapter rather than piling up.
     pub deleted_adapters: u32,
     /// True when the sweep completed without raising any error.
     pub ok: bool,
@@ -69,6 +75,21 @@ pub fn sweep_residual_routes() -> SweepResultFull {
         ok: true,
         message: String::new(),
     };
+
+    // NEVER tear down a live tunnel.
+    //
+    // The boot sweep used to run unconditionally, and it was the second way
+    // "TUN shows on but nothing is proxied" happened: when a previous session's
+    // elevated kernel had outlived the app, deleting its Wintun adapter and
+    // split-default routes left a running kernel with nothing to route. If
+    // anything answers on the controller port a kernel owns those artefacts
+    // right now, so the safe move is to leave them alone — the caller (boot
+    // reconciliation in `core::selfheal`) reclaims the orphan first and sweeps
+    // afterwards.
+    if crate::core::selfheal::controller_served() {
+        result.message = "skipped: a kernel is serving the controller port".into();
+        return result;
+    }
 
     #[cfg(target_os = "windows")]
     {
@@ -92,7 +113,7 @@ pub fn sweep_residual_routes() -> SweepResultFull {
     if result.message.is_empty() {
         result.message = if result.deleted_routes + result.deleted_adapters > 0 {
             format!(
-                "cleaned {} route(s) and {} adapter(s)",
+                "cleaned {} route(s), neutralised {} adapter(s)",
                 result.deleted_routes, result.deleted_adapters
             )
         } else {
@@ -121,11 +142,104 @@ pub fn cleanup_tun_device() {
             .stderr(std::process::Stdio::null())
             .status();
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
     {
-        // No-op on Windows/macOS: the TUN adapter is owned by the kernel
-        // process (WinTun / utun) and is torn down by `taskkill` / process
-        // exit; there is no `ip link delete` equivalent to call.
+        // A Wintun adapter is a real network device and survives the kernel that
+        // created it. Left *enabled* it keeps its IP and shows up in the adapter
+        // list (and in resolver / binding choices) with no routes behind it, so
+        // "TUN off" is not really off. Administratively disabling it is the one
+        // documented, verified way to neutralise it — `netsh interface delete
+        // interface` does not exist on Windows 11 (`找不到下列命令`), which is why the
+        // old sweep silently never cleaned anything up.
+        //
+        // Best effort and bounded: without admin rights this is a no-op, and the
+        // caller still reports honestly (see `sweep_adapter_windows`).
+        let _ = crate::core::proc::run_with_timeout(
+            "netsh",
+            &[
+                "interface",
+                "set",
+                "interface",
+                TUN_DEVICE_NAME,
+                "admin=disable",
+            ],
+            std::time::Duration::from_secs(5),
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // No-op on macOS: utun interfaces are owned by the kernel process and
+        // disappear with it.
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Is the tunnel *actually* installed?
+// ---------------------------------------------------------------------------
+
+/// The two OS-level artefacts a working Windows TUN has, both of which the
+/// kernel installs itself while `tun.auto-route` is on.
+///
+/// Reported so the TUN state machine can stop declaring `On` purely because
+/// *something* answers `GET /version` on 9091 — a probe that cannot tell the
+/// elevated TUN kernel apart from the plain sidecar, an orphan from a previous
+/// session, or a kernel that failed to create the device. That false positive
+/// is precisely "TUN 开着但终端不走代理".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TunArtifacts {
+    /// The `flexclash-tun` Wintun adapter exists.
+    pub adapter: bool,
+    /// At least one of the two split-default routes (`0.0.0.0/1`, `128.0.0.0/1`)
+    /// that `auto-route` installs is present in the live routing table.
+    pub split_routes: bool,
+}
+
+impl TunArtifacts {
+    /// Both artefacts present. Non-Windows hosts report `true` for both: the
+    /// Linux path has no `netsh`/`route` to interrogate here and must not be
+    /// failed by a Windows-shaped probe.
+    pub fn complete(&self) -> bool {
+        self.adapter && self.split_routes
+    }
+}
+
+/// Probe the live system for the TUN artefacts (see [`TunArtifacts`]).
+/// Best-effort: any helper that cannot run degrades to `false` for that
+/// artefact rather than erroring, so the caller can simply retry.
+pub fn tun_artifacts() -> TunArtifacts {
+    #[cfg(target_os = "windows")]
+    {
+        TunArtifacts {
+            adapter: tun_adapter_present(),
+            split_routes: split_routes_present(),
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        TunArtifacts {
+            adapter: true,
+            split_routes: true,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn tun_adapter_present() -> bool {
+    match crate::core::proc::run_with_timeout(
+        "netsh",
+        &["interface", "show", "interface"],
+        SWEEP_TIMEOUT,
+    ) {
+        Ok(out) if out.success => out.stdout.lines().any(|l| l.contains(TUN_DEVICE_NAME)),
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn split_routes_present() -> bool {
+    match crate::core::proc::run_with_timeout("route", &["print", "-4"], SWEEP_TIMEOUT) {
+        Ok(out) if out.success => !parse_auto_route_rows(&out.stdout).is_empty(),
+        _ => false,
     }
 }
 
@@ -241,9 +355,8 @@ fn sweep_routes_windows(result: &mut SweepResultFull) -> std::io::Result<()> {
 #[cfg(target_os = "windows")]
 fn sweep_adapter_windows(result: &mut SweepResultFull) -> std::io::Result<()> {
     // Use `netsh interface show interface` to find a row whose name is
-    // exactly "flexclash-tun". If found and the device is administratively
-    // down, we delete it via `netsh interface set interface ... disabled`
-    // followed by `netsh interface delete interface ...`.
+    // exactly "flexclash-tun". If found, disable it (see below for why the old
+    // `interface delete interface` step was removed).
     let out = crate::core::proc::run_with_timeout(
         "netsh",
         &["interface", "show", "interface"],
@@ -271,11 +384,18 @@ fn sweep_adapter_windows(result: &mut SweepResultFull) -> std::io::Result<()> {
     if !found {
         return Ok(());
     }
-    // Best-effort: disable first, then delete. Both are silent if the
-    // device is already gone. Each one is bounded — `netsh` can block
-    // indefinitely while an adapter is still held open by a live process,
-    // and that is exactly the hang this sweep used to inflict on the TUN
-    // transition.
+    // Best-effort, admin-only, and each call is bounded — `netsh` can block
+    // indefinitely while an adapter is still held open by a live process, and
+    // that is exactly the hang this sweep used to inflict on the TUN transition.
+    //
+    // There is deliberately **no delete step**. `netsh interface delete
+    // interface` does not exist (verified on Windows 11: `找不到下列命令`), and the
+    // earlier code shelled out to it anyway — so every sweep "failed" silently
+    // and a stale Wintun adapter survived forever. Deleting the device is not
+    // needed for correctness either: an administratively **disabled** adapter
+    // takes no traffic, holds no route and is reused (re-enabled) by the next
+    // Wintun session under the same name. Disabling is the operation that
+    // actually neutralises the leftover.
     let disable = crate::core::proc::run_with_timeout(
         "netsh",
         &[
@@ -287,27 +407,33 @@ fn sweep_adapter_windows(result: &mut SweepResultFull) -> std::io::Result<()> {
         ],
         SWEEP_TIMEOUT,
     );
-    if matches!(&disable, Ok(d) if d.timed_out) {
-        result.ok = false;
-        result.message.push_str("netsh disable timed out; ");
-    }
-    let del = crate::core::proc::run_with_timeout(
-        "netsh",
-        &["interface", "delete", "interface", TUN_DEVICE_NAME],
-        SWEEP_TIMEOUT,
-    );
-    match del {
+    match disable {
         Ok(d) if d.timed_out => {
             result.ok = false;
-            result.message.push_str("netsh delete timed out; ");
+            result.message.push_str("netsh disable timed out; ");
         }
         Ok(d) if d.success => result.deleted_adapters += 1,
-        Ok(_) => {}
+        // Honest reporting: changing an interface state requires administrator
+        // rights and FlexClash runs `asInvoker`, so this is the expected outcome
+        // in the common case. Silence here is what hid it.
+        Ok(d) => {
+            result.ok = false;
+            let hint = d.stderr.trim();
+            result.message.push_str(&format!(
+                "netsh set interface {TUN_DEVICE_NAME} admin=disable exited {:?}{} (needs admin?); ",
+                d.code,
+                if hint.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {hint}")
+                },
+            ));
+        }
         Err(e) => {
             result.ok = false;
             result
                 .message
-                .push_str(&format!("netsh delete failed: {e}; "));
+                .push_str(&format!("netsh set interface failed: {e}; "));
         }
     }
     Ok(())
@@ -324,12 +450,17 @@ mod tests {
 
     #[test]
     fn sweep_is_idempotent_and_returns_sensible_result() {
-        // Call twice in a row: second call must be a no-op (no adapters
-        // or routes to clean in CI), and the type must serialise.
+        // Call twice in a row: the second call must not do anything new, and the
+        // type must serialise. `ok` is deliberately not asserted: on a developer
+        // machine that still carries a leftover `flexclash-tun` adapter the sweep
+        // legitimately reports `ok = false` (changing an interface needs admin,
+        // and the app runs `asInvoker`). What must hold is that repeating it is
+        // harmless and the wire shape is stable.
         let r1 = sweep_residual_routes();
         let r2 = sweep_residual_routes();
-        assert!(r1.ok);
-        assert!(r2.ok);
+        // Repeating the sweep must never claim to have cleaned more than the
+        // first pass did — the artefacts are gone (or were never removable).
+        assert!(r2.deleted_routes + r2.deleted_adapters <= r1.deleted_routes + r1.deleted_adapters);
         let json = serde_json::to_string(&r1).unwrap();
         assert!(json.contains("\"deleted_routes\""));
         assert!(json.contains("\"deleted_adapters\""));
