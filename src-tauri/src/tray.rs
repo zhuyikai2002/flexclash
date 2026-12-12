@@ -420,6 +420,7 @@ fn install_impl(app: &AppHandle<Wry>) -> Result<(), AppError> {
     Ok(())
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn handle_menu_event(app: &AppHandle<Wry>, event: MenuEvent) {
     match event.id().as_ref() {
         ID_SHOW => toggle_window_visibility(app),
@@ -477,6 +478,7 @@ fn handle_menu_event(app: &AppHandle<Wry>, event: MenuEvent) {
     }
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn handle_tray_event(app: AppHandle<Wry>, event: TrayIconEvent) {
     // macOS: the status item opens the menu on left click
     // (`show_menu_on_left_click(true)` above), so hiding the window on the same
@@ -502,6 +504,7 @@ fn handle_tray_event(app: AppHandle<Wry>, event: TrayIconEvent) {
     }
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn toggle_window_visibility(app: &AppHandle<Wry>) {
     if let Some(win) = app.get_webview_window("main") {
         if win.is_visible().unwrap_or(false) {
@@ -514,6 +517,7 @@ fn toggle_window_visibility(app: &AppHandle<Wry>) {
     }
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn subscribe_proxy_state(app: &AppHandle<Wry>) {
     let app_for_task = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -541,6 +545,7 @@ fn subscribe_proxy_state(app: &AppHandle<Wry>) {
     });
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn subscribe_tun_state(app: &AppHandle<Wry>) {
     let app_for_task = app.clone();
     tauri::async_runtime::spawn(async move {
