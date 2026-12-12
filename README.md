@@ -191,6 +191,7 @@ graph TB
 - **Mihomo Core**：当前 pin 为 **v1.19.32**。将对应平台的二进制放置于 `src-tauri/binaries/`（`bundle.externalBin` 依此命名解析，缺失会导致构建失败）：
   - Windows: `mihomo-x86_64-pc-windows-msvc.exe`（取自 `mihomo-windows-amd64-compatible-v1.19.32.zip` 内的 exe）
   - Linux: `mihomo-x86_64-unknown-linux-gnu`（取自 `mihomo-linux-amd64-v1.19.32.gz` 解压后的二进制，需 `chmod +x`）
+  - macOS (Apple Silicon): `mihomo-aarch64-apple-darwin`（取自 `mihomo-darwin-arm64-v1.19.32.gz` 解压后的二进制，需 `chmod +x`；sha256 `94a386ec0149…`，与 CI 中 pin 的值一致）
 
   升级内核时只需改 `.github/actions/fetch-mihomo/action.yml` 里的 `version` 与两个 `sha256`（版本与摘要刻意 pin 在同一文件），前端显示的版本号会随之自动更新。
 
@@ -203,6 +204,25 @@ npm install
 # 2. 启动开发模式（前端 Vite + 后端 Tauri 热重载）
 npm run tauri dev
 ```
+
+### macOS：TUN 需要一次性安装免密规则
+
+macOS 没有 Linux 的 file capabilities（`setcap`），内核每次开启 TUN 都必须**真正以
+root 运行**；而 GUI 应用无法渲染安全的密码输入框，所以代码统一走 `sudo -n`：要么
+已经免密、要么立即失败，绝不挂起等密码。
+
+规则由模板渲染，路径是**逐字匹配**的——仓库或 `.app` 挪过位置后旧规则立刻失效，
+表现为开启 TUN 时报 `a password is required`。所以改路径只能重跑脚本，不要手改：
+
+```bash
+./scripts/install-sudoers.sh --check   # 先预览将要写入的规则并过一遍 visudo -c
+./scripts/install-sudoers.sh           # 正式安装（需输入一次密码）
+./scripts/verify-sudoers.sh            # 复核：规则存在 / 语法 / kill 免密 / 内核免密
+```
+
+规则只放行「内核二进制（开发态实际路径、软链接路径、`.app` 内 sidecar）+ `/bin/kill`
+的 TERM/KILL」，不含 `ALL`，也不含 `pkill`。缺了 `kill` 两条会得到「能开不能关」：
+停止时要向 root 内核发信号。
 
 ### 代码检查
 
@@ -226,6 +246,7 @@ cd src-tauri && cargo check
 |------|------|
 | Windows | `FlexClash_<ver>_x64-setup.exe`（NSIS 安装包）、`FlexClash_<ver>_x64_en-US.msi` |
 | Linux | `FlexClash_<ver>_amd64.deb`、`FlexClash_<ver>_amd64.AppImage` |
+| macOS (Apple Silicon) | `FlexClash_<ver>_aarch64.dmg`（未签名、未公证；首次打开需右键「打开」，或 `xattr -d com.apple.quarantine /Applications/FlexClash.app`） |
 
 ### Arch / EndeavourOS 一键安装
 
