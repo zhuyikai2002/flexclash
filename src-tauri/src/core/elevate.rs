@@ -571,7 +571,7 @@ mod platform {
     /// cannot run yields an empty list: "could not check" must not be reported
     /// as "still running", because every caller re-checks the controller port
     /// (the actual thing it cares about) afterwards.
-    fn living_mihomo_pids() -> Vec<u32> {
+    pub(super) fn living_mihomo_pids() -> Vec<u32> {
         let Ok(out) =
             crate::core::proc::run_with_timeout("tasklist", &["/FO", "CSV", "/NH"], KILL_TIMEOUT)
         else {
@@ -995,6 +995,64 @@ pub fn kill_mihomo_elevated() -> Result<()> {
     Err(AppError::Elevation(
         "privilege elevation is Windows-only".into(),
     ))
+}
+
+/// Every live `mihomo*.exe` process id (empty on non-Windows, where the
+/// `pkill` sweep needs no equivalent).
+pub fn living_kernel_pids() -> Vec<u32> {
+    #[cfg(target_os = "windows")]
+    {
+        platform::living_mihomo_pids()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Guarantee no kernel survives, because the *next* step replaces the binary
+/// on disk.
+///
+/// The failure this prevents is user-visible and ugly: an installer that cannot
+/// overwrite `%LOCALAPPDATA%\FlexClash\mihomo.exe`
+/// (`Error opening file for writing`) because a UAC-elevated kernel left over
+/// from an earlier crash still has it mapped. `hard_cleanup` already ran a
+/// non-elevated sweep; whatever is still alive is higher-integrity, so the only
+/// lever left is a single UAC prompt.
+///
+/// Called right before handing control to the installer, never at boot.
+pub fn retire_kernel_for_install() -> Result<()> {
+    let before = living_kernel_pids();
+    if before.is_empty() {
+        return Ok(());
+    }
+    lifecycle(&format!(
+        "{} mihomo process(es) still alive before install: {before:?} — requesting elevation",
+        before.len()
+    ));
+    let elevated = kill_mihomo_elevated();
+
+    // The death is asynchronous: give the OS a moment, then re-check instead of
+    // assuming the prompt did the job.
+    for _ in 0..50 {
+        let left = living_kernel_pids();
+        if left.is_empty() {
+            lifecycle("No kernel left; the install directory is free to replace");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let left = living_kernel_pids();
+    let detail = match elevated {
+        Ok(()) => "termination was requested but the process survived".to_string(),
+        Err(e) => format!("elevation failed: {e}"),
+    };
+    Err(AppError::Tun(format!(
+        "mihomo pid(s) {left:?} are still running and own the installed binary \
+         ({detail}). The installer cannot replace it. Quit FlexClash, kill \
+         mihomo.exe from an administrator terminal, then retry the update."
+    )))
 }
 
 /// Make sure nothing else owns the controller port before we launch TUN.

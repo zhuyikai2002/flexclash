@@ -209,6 +209,18 @@ pub async fn install_update(app: AppHandle, state: State<'_, PendingUpdate>) -> 
     }
     crate::core::sidecar::hard_cleanup();
 
+    // (2b) Nothing may still own the installed `mihomo.exe` when the installer
+    //      runs: an elevated leftover holds the file mapped and Windows refuses
+    //      the overwrite with `Error opening file for writing`, which leaves the
+    //      user staring at a half-finished setup dialog. `hard_cleanup` above is
+    //      a non-elevated sweep, so anything still alive needs one UAC prompt —
+    //      and if it still survives, abort *here* (with the sidecar revived)
+    //      instead of letting the installer fail on a locked file.
+    if let Err(e) = crate::core::elevate::retire_kernel_for_install() {
+        revive_sidecar(&app).await;
+        return Err(format!("install failed: {e}"));
+    }
+
     match update.install(bytes) {
         Ok(()) => Ok(()),
         // (3) The swap can still fail (disk full, signature race, read-only
