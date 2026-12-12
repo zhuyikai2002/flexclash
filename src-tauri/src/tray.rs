@@ -572,12 +572,17 @@ mod tests {
         Image::from_bytes(png).expect("embedded tray png must decode")
     }
 
+    // Only the macOS shape test samples individual pixels; on Windows the
+    // size and bitmap-identity tests are enough, so these would be dead code
+    // there (and `-D warnings` turns that into a build failure).
+    #[cfg(target_os = "macos")]
     fn alpha_at(img: &Image<'_>, x: u32, y: u32) -> u8 {
         let idx = ((y * img.width() + x) * 4 + 3) as usize;
         img.rgba()[idx]
     }
 
     /// Scale a viewBox coordinate to the bitmap.
+    #[cfg(target_os = "macos")]
     fn vb(img: &Image<'_>, v: u32) -> u32 {
         v * img.width() / 32
     }
