@@ -246,3 +246,33 @@ feat(scripts): mihomo 独立启停与控制面板          # scripts/ 全部
 - **macOS 自带 openrsync 2.6.9**，功能是 rsync 3.x 的子集，写脚本时别假设
   GNU rsync 的选项都可用。
 - **本机有代理**，`curl` 本地服务会被代理接管返回 502，测本地必须加 `--noproxy '*'`。
+---
+
+## TUN 起不来的真实原因：本机还装着一个独立 mihomo 守护进程（2026-12-13）
+
+现象：FlexClash 没开，网络却是「mihomo 代理中」；打开 App 后内核是绿的
+（`9091` 返回 v1.19.32、`7897` 监听正常），但 TUN 起不来、流量也没变化。
+
+排查结论：这台机器上还有**第二个 mihomo**，与本项目无关：
+
+| 项 | 值 |
+|---|---|
+| 载体 | `/Library/LaunchDaemons/com.mihomo.daemon.plist`（root，`RunAtLoad` + `KeepAlive`） |
+| 程序 | `/opt/homebrew/bin/mihomo` v1.19.19（Homebrew，2026-01-28 安装） |
+| 配置 | `-d /Users/rik/.config/mihomo`（`mixed-port: 7890`、`external-controller: 0.0.0.0:9090`） |
+| TUN | `tun.enable: true`，`stack: system`，`auto-route: true` → `utun0 = 198.18.0.1`，`1/2/4/8/16/32/64/128` 全部路由指向它 |
+
+它开机即起、被 `KeepAlive` 守住，所以「软件没开也在代理」的是它。
+FlexClash 的 TUN 需要同一份 `198.18.0.0/15` 与默认路由，两者不可能共存，
+这才是 TUN 失败的原因 —— 内核本身启动是成功的（已实测）。
+
+处理：`scripts/retire-standalone-mihomo.sh`（桌面入口 `停用独立 mihomo.command`）
+先备份 plist 到 `~/Library/Application Support/flexclash/retired-daemons/`，
+再 `bootout` + `disable` + 删 plist，最后按「精确命令行」清残留进程、逐条删
+指向 `198.18.0.1` 的残留路由。**不按进程名全杀、不动 `~/.config/mihomo`、
+不改系统 DNS（实测 DNS 仍是 223.5.5.5，该守护进程走 dns-hijack 未改系统设置）**。
+回滚命令打印在脚本收尾。
+
+顺带记一条产品缺口（未实现）：FlexClash 目前不会检测「别的 mihomo 占着
+198.18.0.1 / utun」，只表现为内核绿、TUN 红。若要根治，可在 TUN 开启前做一次
+冲突探测并给出可操作提示。
