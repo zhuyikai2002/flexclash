@@ -1,56 +1,68 @@
-🚀 What's New in v0.6.8
+🚀 What's New in v0.7.0
 
-v0.6.7 上线几分钟后就被真机打出两条新证据：**安装器装不上**（`Error opening file for writing`），以及**TUN 明明在跑流量，界面却报「没有检测到分流路由」**。前者的根因还是那个孤儿提权内核（它锁着要覆盖的 `mihomo.exe`），后者的根因则是**我们认错了 mihomo 在 Windows 上的真实路由形态**。
+这是 FlexClash 的**首个 macOS 版本**，面向 macOS 26（Tahoe）。Windows / Linux 的代码路径未改动，行为与 v0.6.8 一致。
 
-一句话总结：**别猜，去问操作系统。**
+底子是 v0.6.8：本版把它之后的提交（macOS 移植，含上游 v0.6.5–v0.6.8 的同步）一并发布，并补上了 macOS 的打包与发布链路。
 
-## 📦 安装器装不上：内核锁着它要覆盖的文件
+## ⚠️ macOS 是「可用但未签名」的首次发布
 
-你在安装 0.6.7 时遇到的是这个：
+三件事请先知道，再决定要不要装：
 
-```
-Error opening file for writing:
-C:\Users\Administrator\AppData\Local\FlexClash\mihomo.exe
-```
+1. **最低 macOS 26**。`minimumSystemVersion` 从 11.0 提到 26.0 —— Liquid Glass 的硬要求，不是可选。
+2. **没有 Apple 签名，也没有公证**。dmg 只在构建机上能双击直接打开；换一台 Mac 会被 Gatekeeper 拦住，需要右键「打开」，或
+   ```
+   xattr -d com.apple.quarantine /Applications/FlexClash.app
+   ```
+3. **只出 Apple Silicon（arm64）**，Intel Mac 本次没有产物。
 
-`hard_cleanup` 已经做过一次 `taskkill /IM mihomo*.exe /T /F`，但对**提权内核**而言这次清扫会被 UIPI 拒绝——于是进程继续持有 `mihomo.exe` 的文件映射，NSIS 无法覆盖，setup 直接卡在那个对话框上。
+另外用了 AppKit 私有 API（Liquid Glass 需要），所以**不能上架 Mac App Store**，只能直分发。
 
-`install_update` 现在在交出控制权之前多一道闸：
+## 🍎 Liquid Glass 只用在导航层
 
-1. 用 `tasklist` 扫**真实进程表**确认没有 `mihomo*.exe` 存活（不信 `taskkill` 的退出码，原因见 v0.6.7）；
-2. 还有存活 → **弹一次 UAC** 提权清理并复验；
-3. 仍然存活 → **在拉起安装器之前中止**，并把内核复活（`revive_sidecar`），文案直接说清「退出 FlexClash → 管理员终端 kill mihomo.exe → 重试」。
+vibrancy 走 `window-vibrancy 0.8.1` 的 `apply_liquid_glass`，但**只作用于侧边栏**，主内容区保持不透明 —— 玻璃是导航层的材质，不是内容背景。启动日志会打印 `[startup] liquid glass applied (native macOS 26+)`。
 
-宁可报错，也不给用户一个半装到锁文件上的安装器。
+## ⌘ 菜单栏状态项用「形状」表达状态
 
-## 🧭 TUN 红条误报：mihomo 装的不是「分流路由对」
+macOS 菜单栏只读模板图的 **alpha 通道**，再按菜单栏深浅重新着色 —— 彩色的连接/断开图标会被压成同一个纯黑剪影。所以状态改成形状区分：
 
-真机路由表（TUN 正在工作、终端 `curl` 直连返回 204）：
+| 状态 | 图标 |
+|---|---|
+| 已连接（系统代理或 TUN 开） | 实心猫身，眼睛用 `fill-rule="evenodd"` 挖空 |
+| 直连 | 空心轮廓，实心眼睛 |
 
-```
-          0.0.0.0          0.0.0.0      192.168.0.1     192.168.0.19     25   ← 物理
-          0.0.0.0          0.0.0.0       198.18.0.2       198.18.0.1      0   ← TUN
-```
+同时修了两个只在 macOS 上才会犯的错：Quit 不再依赖 `window.close()`（macOS 关掉最后一个窗口进程不会退出，会留下一个没有窗口的幽灵），改为走统一的退出清理再 `app.exit(0)`；`--silent` 隐藏窗口移出 Windows 分支，登录自启不再弹窗。
 
-**根本没有** `0.0.0.0/1` + `128.0.0.0/1`。v0.6.6 的健康检查只认那一对，于是对一条正在跑流量的隧道喊「没检测到分流路由」。更严重的连带问题：**清扫逻辑也只认那一对**——崩溃后残留的 `0.0.0.0/0 → 198.18.0.2` 永远清不掉，默认路由一直指向一个死掉的 Wintun 网卡，这就是又一个「开机断网」的独立成因。
+## 🌐 系统代理与 TUN
 
-修法有三层：
+- **系统代理**走 `networksetup`，HTTP / HTTPS / SOCKS 三族都能读写；切换前快照原值，退出时按快照还原，不会覆盖你原有的代理配置。
+- **TUN** 需要 root，走 `sudo -n` 免密规则（`scripts/install-sudoers.sh` 安装，规则只绑定内核与 `/bin/kill` 的具体路径，不含 `ALL`）。没有权限时**直接失败**，不会静默降级成「看起来开了其实没开」。
+- 僵占内核的清扫**不再按进程名 kill**，改为读 PID 文件 → 用 `lsof` 确认该进程确实持有本应用的 work_dir → 只杀这一个 pid。按名字清扫会误伤本机上任何其他 mihomo。
 
-- **两种形态都认**：`0.0.0.0/1 + 128.0.0.0/1` 对，或 `0.0.0.0/0` 经 TUN。
-- **删除必须精确**：`route delete 0.0.0.0 mask 0.0.0.0` 单独用会删掉**所有**默认路由（包括物理那条，等于立刻断网），所以按 `目标 + 掩码 + 网关` 三要素删除；`/0` 形态的网关再用严格白名单（仅 `198.18.` / `198.19.` / `169.254.`），`10.*`、`192.168.*` 是真实 LAN 网关，永不匹配。
-- **健康检测直接问操作系统**：`GetBestInterface(1.1.1.1)` 取 ifIndex，与 `flexclash-tun` 的 ifIndex 比对——不再猜路由形状，也顺带能识别出「被 VPN / 第二张网卡抢走默认路由」这种真实失效。适配器 ifIndex 从 `netsh interface ipv4 show interfaces` 的 `Idx` 列取（`route print` 的 Interface List 显示的是适配器**描述** `Meta Tunnel`，不是我们配置的名字，所以那条路走不通）。
+## 🧰 附带的独立工具
 
-现场验证：
+`scripts/` 下有一套与主应用解耦的备用控制路径，零依赖：
 
-```
-netsh interface ipv4 show interfaces   →   15  ...  flexclash-tun
-Find-NetRoute 1.1.1.1                  →   InterfaceIndex 15 (flexclash-tun)
-parse_auto_route_rows(真实路由表)       →   选中 1 条: 0.0.0.0 0.0.0.0 198.18.0.2
-```
+- `mihomo-ctl.sh` —— start / stop / restart / status / logs / toggle，端口全部从 `config.yaml` 解析，不硬编码
+- `mihomo-panel.py` + `panel.html` —— 单文件控制面板（状态、模式、代理组、规则、连接、流量）
+- `install-desktop-shortcut.sh` / `install-panel-shortcut.sh` —— 生成桌面入口
+- `retire-standalone-mihomo.sh` —— 本机若另装了一个开机自启的 mihomo（root LaunchDaemon 且开着 TUN），它会占住 `198.18.0.0/15` 与默认路由，FlexClash 的 TUN 永远起不来。这个脚本可回滚地停用并卸载它
+
+⚠️ 主应用运行期间请使用应用内的开关；`mihomo-ctl.sh` 是独立实例的备用工具，两者同时管理同一个内核会互相抢端口。
+
+## 🐞 本版顺带修掉的
+
+- `tray.rs` 的图标测试辅助函数只在 macOS 有调用点，Windows 目标下成了死代码 —— 之前本地 clippy 一直是干净的，因为本地就是 macOS。这类缺口现在由 CI 的 Windows runner 兜住。
+- `src/bindings.ts` 生成物与 `profile.rs` 的文档注释不同步，触发 bindings drift。
+- 透明代理与开机自启两张卡片在 macOS 上还在说 Windows 的事（Wintun、UAC、注册表路径），已按平台分支。
+- `scripts/sudoers/flexclash` 模板里写死了开发机的绝对路径，改为安装时解析（triple 问 `rustc`，路径取 `pwd -P` / `pwd -L` 两种形态）。
 
 ## 📝 其他
 
-- 版本号在 5 处（`package.json` / `package-lock.json` × 2 / `Cargo.toml` / `Cargo.lock` / `tauri.conf.json`）全部对齐 0.6.8。
-- 新增 Windows 依赖特性 `Win32_NetworkManagement_IpHelper`（`GetBestInterface`）。
-- 新增单测：真实 `route print` 快照（含 `Meta Tunnel` 接口行）必须只选中 TUN 默认路由，且物理 `/0` 与 LAN 网关永不被选中。
-- 无 IPC 类型变更，`src/bindings.ts` 无需重新生成。`cargo check --lib --tests` 通过，`rustfmt --check` 干净，CI 绿灯。
+- 版本号在 5 处（`package.json` / `package-lock.json` × 2 / `Cargo.toml` / `Cargo.lock` / `tauri.conf.json`）全部对齐 0.7.0。
+- `src-tauri/icons/icon.icns` 从 `.gitignore` 移出并入库 —— CI 干净检出后没有它，macOS 打包会直接报找不到图标。
+- 发布矩阵新增 `macos-14`（`aarch64-apple-darwin`），sidecar 拉取动作新增 darwin 资产与其 sha256。
+- CI（`windows-latest`）全绿：rustfmt / clippy `-D warnings` / 单测 / 集成测试 / bindings drift / 前端 type-check。
+
+## 🧪 还没验证的部分
+
+macOS 的 **TUN 实机启停（utun 创建与清理）**、**系统代理实机切换**、**菜单栏图标观感** 都还没有在真机上走完一轮 —— 需要管理员口令，且当前环境无录屏权限。代码路径与打包链路已验证，功能验收请以实际使用为准；发现问题直接提 issue。

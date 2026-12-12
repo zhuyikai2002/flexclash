@@ -12,8 +12,8 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/zhuyikai2002/flexclash/ci.yml?branch=main&label=CI&logo=githubactions&logoColor=white)](https://github.com/zhuyikai2002/flexclash/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/zhuyikai2002/flexclash?include_prereleases&label=release)](https://github.com/zhuyikai2002/flexclash/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-0078D4?logo=windows&logoColor=white)](#平台支持)
-[![Version](https://img.shields.io/badge/release-v0.6.8-success)](https://github.com/zhuyikai2002/flexclash/releases)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-0078D4?logo=windows&logoColor=white)](#平台支持)
+[![Version](https://img.shields.io/badge/release-v0.7.0-success)](https://github.com/zhuyikai2002/flexclash/releases)
 
 <strong>Web 前端打包 ~100 KB gzip · 待机 CPU 趋近 0% · 编译期类型强契约 · 0 警告 0 类型错误</strong>
 
@@ -177,7 +177,7 @@ graph TB
 | Windows 11 | ✅ 完整支持 | WinINET / 注册表原子操作 | 支持原生 Mica 背景 + Wintun |
 | Windows 10 | ✅ 完整支持 | WinINET / 注册表原子操作 | 支持 Acrylic 背景 + Wintun |
 | Linux (GNOME / WSL2 / Arch) | ✅ 完整支持 | gsettings 原生控制 | 平台条件编译，0 Error 构建；Arch/EndeavourOS 提供 PKGBUILD 一键安装 |
-| macOS | 🚧 开发中 | networksetup（已实现） | 系统代理三族读写 + 配置快照还原已落地；原生 Liquid Glass（macOS 26+）与菜单栏图标（模板图，随连接状态切换实心/空心）已接入；TUN 走 `sudo -n` 免密方案，待实机 TUN 验证与发布流水线 |
+| macOS 26 (Apple Silicon) | ⚠️ 预览版（未签名） | networksetup 三族读写 + 快照还原 | 原生 Liquid Glass + 菜单栏模板图图标；TUN 走 `sudo -n` 免密规则。dmg 未做 Apple 签名与公证，首次打开需右键「打开」或 `xattr -d com.apple.quarantine`；仅 arm64 |
 
 ---
 
