@@ -315,6 +315,12 @@ pub fn install<R: tauri::Runtime>(_app: &AppHandle<R>) -> Result<(), AppError> {
     Ok(())
 }
 
+// Only the two desktop platforms have a tray, and this function calls
+// `icon_for` / `is_active`, which are gated to exactly those two. Without this
+// attribute the Linux build fails to *resolve* them (`E0425: cannot find
+// function is_active`) — `allow(dead_code)` at the module top cannot help,
+// because this is not a lint but a name-resolution error.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 fn install_impl(app: &AppHandle<Wry>) -> Result<(), AppError> {
     // Build the menu. The tray exists before the renderer has told us its
     // locale, so it starts in the i18n default (zh-CN); the renderer then
