@@ -1026,17 +1026,38 @@ pub fn retire_kernel_for_install() -> Result<()> {
     if before.is_empty() {
         return Ok(());
     }
+
+    // First try the handle we may still hold: `install_update` runs in the
+    // process that spawned the TUN kernel, and `TerminateProcess` on the
+    // `ShellExecuteExW` handle crosses integrity levels on its own. That is the
+    // common case (TUN on, no crash) and it needs no UAC prompt.
+    let mut failure = stop_elevated_mihomo().err().map(|e| e.to_string());
+    for _ in 0..20 {
+        if living_kernel_pids().is_empty() {
+            lifecycle("Kernel retired through its spawn handle; install directory is free");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Only a kernel whose handle died with an earlier process is left here —
+    // a UAC prompt is then the only lever.
     lifecycle(&format!(
-        "{} mihomo process(es) still alive before install: {before:?} — requesting elevation",
-        before.len()
+        "{} mihomo process(es) still alive before install: {:?} — requesting elevation",
+        living_kernel_pids().len(),
+        living_kernel_pids()
     ));
-    let elevated = kill_mihomo_elevated();
+    if let Err(e) = kill_mihomo_elevated() {
+        failure = Some(match failure {
+            Some(prev) => format!("{prev}; elevated kill failed: {e}"),
+            None => format!("elevated kill failed: {e}"),
+        });
+    }
 
     // The death is asynchronous: give the OS a moment, then re-check instead of
     // assuming the prompt did the job.
     for _ in 0..50 {
-        let left = living_kernel_pids();
-        if left.is_empty() {
+        if living_kernel_pids().is_empty() {
             lifecycle("No kernel left; the install directory is free to replace");
             return Ok(());
         }
@@ -1044,10 +1065,7 @@ pub fn retire_kernel_for_install() -> Result<()> {
     }
 
     let left = living_kernel_pids();
-    let detail = match elevated {
-        Ok(()) => "termination was requested but the process survived".to_string(),
-        Err(e) => format!("elevation failed: {e}"),
-    };
+    let detail = failure.unwrap_or_else(|| "the process survived termination".to_string());
     Err(AppError::Tun(format!(
         "mihomo pid(s) {left:?} are still running and own the installed binary \
          ({detail}). The installer cannot replace it. Quit FlexClash, kill \
