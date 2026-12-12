@@ -11,6 +11,7 @@ pub mod kernel_version;
 pub mod log_parse;
 pub mod proc;
 pub mod route_guard;
+pub mod selfheal;
 pub mod shutdown;
 pub mod sidecar;
 pub mod speedtest;

@@ -32,6 +32,16 @@ use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Release builds use `panic = "abort"`, so a panic tears the process down
+    // without unwinding: no `Drop`, no `RunEvent`, no close hook. Without this
+    // the `ProxyEnable=1` the user's session wrote survives, and the next boot
+    // comes up pointing every WinINET client at a port nobody serves — i.e.
+    // "开机会断网". The hook is the only code that still gets to run.
+    std::panic::set_hook(Box::new(|info| {
+        eprintln!("[panic] {info}");
+        crate::core::selfheal::release_on_panic();
+    }));
+
     // Parse silent flag *before* the Tauri builder so the managed state
     // is correct on first read from any setup hook.
     let silent = startup::parse_silent_flag();
@@ -120,6 +130,25 @@ pub fn run() {
             // M9: hand the AppHandle to the elevate module so the
             // TUN manager can resolve the mihomo work dir at any time.
             crate::core::elevate::install(handle.clone());
+
+            // Boot reconciliation, before anything else can read OS state.
+            //
+            // Two pieces of persistent state can outlive this process (a crash,
+            // a `taskkill`, or Windows logging off skips every exit hook):
+            //   * `ProxyEnable=1` pointing at a loopback port nobody serves —
+            //     the machine was offline from boot until the user opened us,
+            //     and the UI then displayed that stale value as "proxy on";
+            //   * a kernel from a previous session still holding 9091, which
+            //     makes the TUN health probe answer on behalf of a process we
+            //     just killed ("TUN 开着但终端不走代理").
+            // Repair both here, so the renderer's very first read is the truth.
+            let healed = crate::core::selfheal::reconcile_at_boot(&handle);
+            if !healed.notes.is_empty() {
+                eprintln!(
+                    "[startup] selfheal applied {} repair(s)",
+                    healed.notes.len()
+                );
+            }
 
             // Phase R3: spawn the once-per-second state broadcaster.
             crate::core::watcher::spawn_state_watcher(
@@ -295,7 +324,10 @@ pub fn run() {
                 }
             }
 
-            // M7: defensive route sweep (M9 will fill in real work).
+            // M7/M9: defensive route sweep. `sweep_residual_routes` refuses to
+            // run while a kernel still serves the controller port (see its
+            // docs) — by this point `reconcile_at_boot` has already reclaimed
+            // any leftover one, so a clean boot really is clean.
             let sweep = crate::core::startup::sweep_residual_routes();
             if !sweep.ok {
                 eprintln!("[startup] route sweep reported failure (ok=false)");
@@ -319,6 +351,17 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(invoke_handler)
-        .run(tauri::generate_context!())
-        .expect("error while running FlexClash");
+        .build(tauri::generate_context!())
+        .expect("error while building FlexClash")
+        // Every exit path funnels through one release routine. `ExitRequested`
+        // covers "last window really closed"; `Exit` covers a runtime-initiated
+        // teardown. Both are idempotent, and together with the window-close hook,
+        // the Windows session-end subclass and the panic hook they close every
+        // way this process can stop leaving the system proxy enabled.
+        .run(|handle, event| match event {
+            tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
+                crate::core::selfheal::release_on_exit(handle);
+            }
+            _ => {}
+        });
 }

@@ -13,11 +13,12 @@
 // ============================================================================
 
 import { defineStore } from 'pinia'
-import type { UpdateInfo } from '@/bindings'
+import type { UpdateInfo, UpdateMode } from '@/bindings'
 import { useNoticesStore } from '@/stores/notices'
 import {
   checkUpdate,
   downloadUpdate,
+  getUpdateMode,
   installUpdate,
   listenProgress,
 } from '@/services/updater'
@@ -41,6 +42,10 @@ interface UpdaterState {
   promptOpen: boolean
   /** Guards the progress listener against double-attach. */
   listening: boolean
+  /** How this build was installed. Defaults to `selfUpdate` so the UI stays
+   *  functional before the mode resolves; a package-managed install flips it
+   *  and hides the download/install affordances. */
+  updateMode: UpdateMode
 }
 
 export const useUpdaterStore = defineStore('updater', {
@@ -50,6 +55,7 @@ export const useUpdaterStore = defineStore('updater', {
     progress: 0,
     promptOpen: false,
     listening: false,
+    updateMode: 'selfUpdate',
   }),
 
   getters: {
@@ -58,6 +64,9 @@ export const useUpdaterStore = defineStore('updater', {
     isBusy: (s): boolean =>
       s.phase === 'checking' || s.phase === 'downloading' || s.phase === 'installing',
     isReady: (s): boolean => s.phase === 'ready',
+    /** False when the distro package manager owns the binary — the in-app
+     *  updater would fail on permissions, so we offer upgrade guidance only. */
+    canSelfUpdate: (s): boolean => s.updateMode === 'selfUpdate',
     /** `v0.5.0` or empty when nothing is known. */
     versionLabel: (s): string => (s.info ? `v${s.info.version}` : ''),
   },
@@ -75,11 +84,24 @@ export const useUpdaterStore = defineStore('updater', {
       })
     },
 
-    /** Cold start: attach the listener, then check silently. Never nags the
-     *  user over a network error — that only surfaces in the settings card. */
+    /** Cold start: attach the listener, resolve the install mode, then check
+     *  silently. Never nags the user over a network error — that only surfaces
+     *  in the settings card. */
     async init(): Promise<void> {
+      await this.resolveMode()
       await this.attachProgress()
       await this.check({ silent: true })
+    },
+
+    /** Ask the backend how this build was installed. Failure is non-fatal: we
+     *  keep the optimistic `selfUpdate` default and let the install path
+     *  produce the authoritative error. */
+    async resolveMode(): Promise<void> {
+      try {
+        this.updateMode = await getUpdateMode()
+      } catch {
+        // Keep default; the Rust side still refuses unsafe installs.
+      }
     },
 
     async check(opts: { silent?: boolean } = {}): Promise<void> {
@@ -91,7 +113,9 @@ export const useUpdaterStore = defineStore('updater', {
         if (info) {
           this.info = info
           this.phase = 'available'
-          if (opts.silent) this.promptOpen = true
+          // Only nag on cold start when we can actually act on it; a
+          // package-managed user would just get a button that refuses.
+          if (opts.silent && this.canSelfUpdate) this.promptOpen = true
         } else {
           this.info = null
           this.phase = 'uptodate'
@@ -107,6 +131,7 @@ export const useUpdaterStore = defineStore('updater', {
      *  "show the error". */
     async download(): Promise<void> {
       if (this.phase === 'downloading' || this.phase === 'installing') return
+      if (!this.canSelfUpdate) return
       this.phase = 'downloading'
       this.progress = 0
       useNoticesStore().clearSource('updater')
@@ -126,6 +151,7 @@ export const useUpdaterStore = defineStore('updater', {
      *  means the platform deferred the swap, so we stay in `ready`. */
     async install(): Promise<void> {
       if (this.phase !== 'ready') return
+      if (!this.canSelfUpdate) return
       this.phase = 'installing'
       useNoticesStore().clearSource('updater')
       try {

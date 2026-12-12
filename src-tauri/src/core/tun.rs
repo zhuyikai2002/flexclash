@@ -118,6 +118,48 @@ pub fn is_on<R: Runtime>(app: &AppHandle<R>) -> bool {
         .unwrap_or(false)
 }
 
+/// Wait — bounded — for the OS-level TUN artefacts to appear after the elevated
+/// kernel reported healthy, and turn a missing one into an actionable warning.
+///
+/// `auto-route` publishes the adapter and the default path a moment *after* the
+/// controller answers, so a single immediate check would produce false alarms;
+/// three seconds is far beyond the observed install time and still short enough
+/// to keep the toggle responsive.
+///
+/// Returns `Some(warning)` when the tunnel is not really carrying traffic. It
+/// does **not** fail the transition: a kernel that answers and whose TUN is
+/// half-installed is still a working proxy for WinINET clients, and forcing the
+/// user back to `Failed` would be a regression. Reporting it is the point —
+/// silently claiming "已启用" is what made this hard to diagnose.
+fn wait_for_tun_artifacts<R: Runtime>(app: &AppHandle<R>) -> Option<String> {
+    const BUDGET: std::time::Duration = std::time::Duration::from_millis(3_000);
+    const STEP: std::time::Duration = std::time::Duration::from_millis(150);
+
+    let deadline = std::time::Instant::now() + BUDGET;
+    let mut seen = route_guard::tun_artifacts();
+    while !seen.complete() && std::time::Instant::now() < deadline {
+        std::thread::sleep(STEP);
+        seen = route_guard::tun_artifacts();
+    }
+    if seen.complete() {
+        return None;
+    }
+
+    let missing = match (seen.adapter, seen.default_path) {
+        (false, false) => "虚拟网卡 flexclash-tun 和经过 TUN 的默认路由",
+        (false, true) => "虚拟网卡 flexclash-tun",
+        (true, false) => "经过 TUN 的默认路由（Windows 没有把公网流量发给 TUN）",
+        // Unreachable: `complete()` already returned true above.
+        (true, true) => "TUN 工件",
+    };
+    let msg = format!(
+        "TUN 内核已启动，但没有检测到{missing}：只有走系统代理的程序生效，\
+         终端 / WSL / 游戏等直连流量不会被接管。请查看内核日志（可能是权限或网卡未创建）。"
+    );
+    lifecycle_log(app, &format!("TUN artifacts missing: {msg}"));
+    Some(msg)
+}
+
 #[derive(Debug, Clone, Serialize, specta::Type)]
 pub struct TunStatus {
     pub state: TunState,
@@ -329,6 +371,37 @@ impl TunManager {
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
 
+        // The sidecar's listening socket can outlive the kill. If it is still
+        // there when the elevated kernel starts, the elevated child loses the
+        // bind race and exits — while the health probe below would read the
+        // *old* process's `/version` and report success. Wait for a clean slate.
+        if !crate::core::selfheal::wait_controller_released(std::time::Duration::from_secs(3)) {
+            lifecycle_log(
+                app,
+                "Controller port still answered 3s after stopping the sidecar — continuing; \
+                 kernel ownership will be verified after launch",
+            );
+        }
+
+        // 3b. Nothing may own the controller port from here on.
+        //
+        // The elevated child is NOT job-guarded (a UAC-spawned process cannot
+        // inherit the job object), so a crash or force-kill of the app leaves it
+        // running and holding 9091/7897. Launching on top of it loses the port
+        // race while `wait_until_healthy` reads the **old** kernel's `/version`
+        // and reports success — so the UI claims "TUN on" while the new kernel
+        // is dead and nothing is routed. Reclaim first, and fail loudly if the
+        // port cannot be freed.
+        lifecycle_log(app, "Ensuring the controller port is free…");
+        if let Err(e) = crate::core::elevate::clear_stale_kernel(std::time::Duration::from_secs(5))
+        {
+            let _ = profile::inject_tun_config(storage, false, advanced);
+            let post = route_guard::sweep_residual_routes();
+            self.record_sweep(post);
+            self.set_state(TunState::Failed, Some(format!("stale kernel: {e}")));
+            return Err(e);
+        }
+
         // 4. Ask the elevate layer to launch mihomo with TUN. On UAC
         //    cancel it returns Err(ElevateCancelled); we map that to
         //    the "failed" state and roll back the config patch.
@@ -343,11 +416,27 @@ impl TunManager {
                     crate::core::elevate::wait_until_healthy(std::time::Duration::from_secs(15));
                 match wait {
                     Ok(()) => {
+                        // The probe above only proves *somebody* answers on 9091.
+                        // Two more checks decide whether TUN is really on:
+                        //   (a) the child we spawned is still alive (it exits
+                        //       immediately if it lost the port race), and
+                        //   (b) the OS actually has the Wintun adapter and the
+                        //       split-default routes `auto-route` installs.
+                        // Both were assumed before, and both can be false while
+                        // the UI happily shows "已启用".
+                        if !crate::core::elevate::elevated_kernel_alive() {
+                            let msg = "the elevated kernel exited right after launch \
+                                       (another process may own 9091/7897)"
+                                .to_string();
+                            let _ = profile::inject_tun_config(storage, false, advanced);
+                            let post = route_guard::sweep_residual_routes();
+                            self.record_sweep(post);
+                            self.set_state(TunState::Failed, Some(msg.clone()));
+                            return Err(AppError::Tun(msg));
+                        }
+                        let artifacts = wait_for_tun_artifacts(app);
                         lifecycle_log(app, "Elevated kernel healthy — TUN on");
-                        self.set_state(TunState::On, None);
-                        // The main app already has the controller URL
-                        // pinned to 127.0.0.1:9091 so the elevated
-                        // child's REST API is reachable directly.
+                        self.set_state(TunState::On, artifacts);
                         let _ = app.emit(TUN_STATE_CHANGED, self.snapshot());
                         Ok(self.snapshot())
                     }
@@ -422,6 +511,19 @@ impl TunManager {
         // Belt-and-suspenders: the kernel normally reaps its own device on
         // exit, but a SIGKILLed/crashed one can leave `flexclash-tun` behind.
         route_guard::cleanup_tun_device();
+
+        // The terminated kernel's listening socket can outlive the kill by a few
+        // milliseconds, and `route_guard::sweep_residual_routes` refuses to touch
+        // the adapter/routes while anything serves the controller port. Wait for
+        // it to go away, otherwise "turn TUN off" silently leaves the
+        // split-default routes pointing at a device that no longer carries
+        // traffic — i.e. the machine goes offline.
+        if !crate::core::selfheal::wait_controller_released(std::time::Duration::from_secs(2)) {
+            lifecycle_log(
+                app,
+                "Controller port still answered after the kernel exited; route sweep may be skipped",
+            );
+        }
 
         // 2. Strip the tun block. `advanced` is irrelevant here:
         //    disabling removes the whole block.

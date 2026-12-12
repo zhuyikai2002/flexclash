@@ -1,44 +1,56 @@
-🚀 What's New in v0.6.4
+🚀 What's New in v0.6.8
 
-v0.6.3 修好了 TUN 关不掉的卡死，但那只是把症状按住；v0.6.4 把**根因连同它藏着的三处连带问题一起挖干净**，顺带把内核推到 **v1.19.32**，并让界面上的版本号从此由二进制自己回答。
+v0.6.7 上线几分钟后就被真机打出两条新证据：**安装器装不上**（`Error opening file for writing`），以及**TUN 明明在跑流量，界面却报「没有检测到分流路由」**。前者的根因还是那个孤儿提权内核（它锁着要覆盖的 `mihomo.exe`），后者的根因则是**我们认错了 mihomo 在 Windows 上的真实路由形态**。
 
-一句话总结：**该杀的进程一定杀得掉，该有的超时一定等不到，该显示的版本一定是真的。**
+一句话总结：**别猜，去问操作系统。**
 
-## 🛑 TUN 开关卡死：三个真正的根因
+## 📦 安装器装不上：内核锁着它要覆盖的文件
 
-此前点击「关闭 TUN」偶发界面整体无响应。这不是单点 Bug，而是一条**从 Windows 提权、内核回收一路错到 Linux 信号 escalation** 的因果链。
+你在安装 0.6.7 时遇到的是这个：
 
-- **Windows 提权进程回收死锁（首要根因）**：应用以 `asInvoker` 完整性级别运行，UAC 提权拉起的内核是高完整性进程，于是 `taskkill` **会被 Windows 的 UIPI 直接拒绝**。而原先的兜底又用镜像名 `mihomo.exe` 去找进程，打包出来的真名却是 `mihomo-x86_64-pc-windows-msvc.exe`，**永远匹配不到任何东西**。更糟的是：无论失败与否，代码都把它当作「已成功」返回。
-  结果是：内核死死占着 9091/7897 不退 → 配置被强行剥离 → Sidecar 在它之上重启 → 秒崩 → supervisor 退避重试 → 熔断。**现在改为经 `ShellExecuteExW` + `SEE_MASK_NOCLOSEPROCESS` 取得内核进程句柄，用 `TerminateProcess` 跨完整性级别真正终结**，并如实上报成功与失败。
-- **锁把阻塞工作全圈了进去**：整个 TUN 状态迁移期间持一把 `Mutex`，而临界区里串行着最多六次**无超时的**外部调用（`taskkill` × 2、`route print`、`route delete` × N、`netsh` × 3）。任何一次卡住，整条状态机连同所有 IPC 一起僵住。**现在状态锁降级为 RAII 令牌（`AtomicBool` + 守卫），阻塞体移出异步运行时。**
-- **Linux 侧的信号升级从不触发**：`kill -TERM` 返回 0 只代表**信号已投递**，不代表进程已退出，代码却据此认定优雅关闭成功，SIGKILL 升级路径**从未执行**，随后是一个无上限的 `child.wait()`。**现在按真实时钟判定**：宽限期到点才升级 SIGKILL，回收也全程有界。
+```
+Error opening file for writing:
+C:\Users\Administrator\AppData\Local\FlexClash\mihomo.exe
+```
 
-## ⏱️ 全链路有界超时（bounded timeouts）
+`hard_cleanup` 已经做过一次 `taskkill /IM mihomo*.exe /T /F`，但对**提权内核**而言这次清扫会被 UIPI 拒绝——于是进程继续持有 `mihomo.exe` 的文件映射，NSIS 无法覆盖，setup 直接卡在那个对话框上。
 
-新增统一进程执行器，**所有**阻塞式外部调用（`taskkill` / `pkill` / `route` / `netsh` / `mihomo -v`）一律走它，两条铁律：
+`install_update` 现在在交出控制权之前多一道闸：
 
-- **绝不无限等待**：超预算即终止进程并返回已捕获的输出。
-- **绝不因读管道而阻塞**：stdout/stderr 在独立线程里排空，并且**超时后直接脱手而非 join**。这里藏着一个真实教训：`cmd /C ping` 会把管道交给**孙进程**，`kill` 只杀得掉直接子进程，无条件 `join()` 会一直等到孙进程 lifetimes 走完——有界等待因此必须是「短暂沉淀 + 快照 + 脱手」。
+1. 用 `tasklist` 扫**真实进程表**确认没有 `mihomo*.exe` 存活（不信 `taskkill` 的退出码，原因见 v0.6.7）；
+2. 还有存活 → **弹一次 UAC** 提权清理并复验；
+3. 仍然存活 → **在拉起安装器之前中止**，并把内核复活（`revive_sidecar`），文案直接说清「退出 FlexClash → 管理员终端 kill mihomo.exe → 重试」。
 
-## 📡 TUN 生命周期可观测
+宁可报错，也不给用户一个半装到锁文件上的安装器。
 
-四个核心生命周期节点现在会打出 `[TUN_LIFECYCLE]` 日志（请求 / 槽位释放 / 内核拉起 / 停止结果），**复用既有的内核日志通道直达前端**，不引入任何新依赖。下次再遇到卡死，日志会直接告诉你它死在哪一步——包括「停止失败，TUN 保持原状」这种此前被静默吞掉的情形。
+## 🧭 TUN 红条误报：mihomo 装的不是「分流路由对」
 
-## 🚀 内核升级至 Mihomo v1.19.32
+真机路由表（TUN 正在工作、终端 `curl` 直连返回 204）：
 
-- **Windows / Linux 双平台二进制同步升级**，版本号与 sha256 摘要统一 pin 在 `fetch-mihomo` action 的同一处，杜绝 CI 与发布包跑在不同内核上。
-- 摘要口径保持不变：Windows 取 zip 内 exe 的哈希，Linux 取解压后二进制的哈希（gzip 头部字节不稳定，用压缩包自身的哈希做 pin 是坏主意）。
+```
+          0.0.0.0          0.0.0.0      192.168.0.1     192.168.0.19     25   ← 物理
+          0.0.0.0          0.0.0.0       198.18.0.2       198.18.0.1      0   ← TUN
+```
 
-## 🏷️ 内核版本号不再硬编码
+**根本没有** `0.0.0.0/1` + `128.0.0.0/1`。v0.6.6 的健康检查只认那一对，于是对一条正在跑流量的隧道喊「没检测到分流路由」。更严重的连带问题：**清扫逻辑也只认那一对**——崩溃后残留的 `0.0.0.0/0 → 198.18.0.2` 永远清不掉，默认路由一直指向一个死掉的 Wintun 网卡，这就是又一个「开机断网」的独立成因。
 
-订阅对话框里的 `User-Agent` 此前写死为 `mihomo/1.19.30`——**已经落后两个内核版本，而且没有任何机制会发现它过期**，结果是让用户发送一个应用自己都不会发送的 UA。
+修法有三层：
 
-- **Rust 端**新增 `get_kernel_binary_version`：直接运行 `mihomo -v` 读取二进制。它**不需要内核正在运行**——而 REST 的 `GET /version` 需要，所以 About 面板、启动前的订阅对话框都能拿到答案。
-- **前端**改为 `onMounted`/打开时读取并绑定响应式值；**前端已不存在任何 Mihomo 版本字面量**，以后升级内核无需改一行前端。
-- 解析按「`v` 前缀 + 点分数字」的**形状**扫描而非匹配整行，因此从旧的 `mihomo v1.19.x ...` 到新的 `Mihomo Meta v1.19.x ...` 横幅变化都能正确识别；该逻辑是纯函数，7 个单测覆盖新旧横幅、预发布后缀、以及 `Use tags: v1` 这类必须被拒绝的散文。
-- 版本探测同样在**带超时**的执行器内、并且**移出异步运行时**，绝不会成为新的卡死源。
+- **两种形态都认**：`0.0.0.0/1 + 128.0.0.0/1` 对，或 `0.0.0.0/0` 经 TUN。
+- **删除必须精确**：`route delete 0.0.0.0 mask 0.0.0.0` 单独用会删掉**所有**默认路由（包括物理那条，等于立刻断网），所以按 `目标 + 掩码 + 网关` 三要素删除；`/0` 形态的网关再用严格白名单（仅 `198.18.` / `198.19.` / `169.254.`），`10.*`、`192.168.*` 是真实 LAN 网关，永不匹配。
+- **健康检测直接问操作系统**：`GetBestInterface(1.1.1.1)` 取 ifIndex，与 `flexclash-tun` 的 ifIndex 比对——不再猜路由形状，也顺带能识别出「被 VPN / 第二张网卡抢走默认路由」这种真实失效。适配器 ifIndex 从 `netsh interface ipv4 show interfaces` 的 `Idx` 列取（`route print` 的 Interface List 显示的是适配器**描述** `Meta Tunnel`，不是我们配置的名字，所以那条路走不通）。
+
+现场验证：
+
+```
+netsh interface ipv4 show interfaces   →   15  ...  flexclash-tun
+Find-NetRoute 1.1.1.1                  →   InterfaceIndex 15 (flexclash-tun)
+parse_auto_route_rows(真实路由表)       →   选中 1 条: 0.0.0.0 0.0.0.0 198.18.0.2
+```
 
 ## 📝 其他
 
-- README 与 CONTRIBUTING 同步到 v1.19.32，并明确标注本次修复的 Windows UAC 回收死锁与 Linux TUN 无超时挂死。
-- 版本号在 5 处（`package.json` / `package-lock.json` × 2 / `Cargo.toml` / `Cargo.lock` / `tauri.conf.json`）全部对齐 0.6.4。
+- 版本号在 5 处（`package.json` / `package-lock.json` × 2 / `Cargo.toml` / `Cargo.lock` / `tauri.conf.json`）全部对齐 0.6.8。
+- 新增 Windows 依赖特性 `Win32_NetworkManagement_IpHelper`（`GetBestInterface`）。
+- 新增单测：真实 `route print` 快照（含 `Meta Tunnel` 接口行）必须只选中 TUN 默认路由，且物理 `/0` 与 LAN 网关永不被选中。
+- 无 IPC 类型变更，`src/bindings.ts` 无需重新生成。`cargo check --lib --tests` 通过，`rustfmt --check` 干净，CI 绿灯。

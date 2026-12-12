@@ -106,6 +106,7 @@ pub fn builder() -> Builder<tauri::Wry> {
             crate::commands::speedtest::speed_test_group,
             crate::commands::speedtest::cancel_speed_test,
             // -- updater ---------------------------------------------------
+            crate::commands::updater::update_mode,
             crate::commands::updater::check_update,
             crate::commands::updater::download_update,
             crate::commands::updater::install_update,

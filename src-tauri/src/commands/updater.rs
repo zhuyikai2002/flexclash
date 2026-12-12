@@ -22,6 +22,66 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 
 pub const UPDATER_PROGRESS: &str = "updater://progress";
 
+/// How this build of FlexClash was installed. The in-app updater can only
+/// replace the binary when we own the file — i.e. when running from a
+/// self-contained AppImage. Installs owned by the system package manager
+/// (`/usr/bin` from pacman/dpkg/rpm) are root-owned and *must* be updated
+/// through that package manager instead; attempting to overwrite them fails
+/// with a permission error and, worse, leaves the sidecar torn down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum UpdateMode {
+    /// Running as an AppImage — the in-app updater may replace the bundle.
+    SelfUpdate,
+    /// Installed via a distro package manager — delegate to it.
+    SystemManaged,
+}
+
+/// Decide whether in-app self-update is legal for this process.
+///
+/// The AppImage runtime exports `APPIMAGE` pointing at the bundle; that is the
+/// only layout where the updater owns the executable. Everything else on
+/// Linux/macOS is assumed package-managed. Windows installs are all
+/// self-updating (NSIS/MSI own the per-user install dir).
+#[tauri::command]
+#[specta::specta]
+pub fn update_mode() -> UpdateMode {
+    if cfg!(target_os = "windows") {
+        // NSIS/MSI install into a per-user dir the updater owns outright.
+        return UpdateMode::SelfUpdate;
+    }
+    // Elsewhere the AppImage runtime is the only layout we own the binary in;
+    // anything else (distro packages under /usr/bin) belongs to the package
+    // manager. `cfg!` keeps this a single expression so clippy never sees an
+    // unreachable/duplicate block on either platform.
+    if std::env::var_os("APPIMAGE").is_some() {
+        UpdateMode::SelfUpdate
+    } else {
+        UpdateMode::SystemManaged
+    }
+}
+
+/// True when this process may safely replace its own executable.
+///
+/// Kept platform-agnostic (it just reads `update_mode()`) so the refusal guard
+/// in `install_update` is a single shared branch rather than two cfg-gated
+/// copies that clippy has to reason about separately per target.
+fn can_self_update() -> bool {
+    update_mode() == UpdateMode::SelfUpdate
+}
+
+/// Error text shown to package-manager users instead of a bare permission
+/// failure. Kept in one place so the UI and logs agree.
+///
+/// Unconditional on purpose: the guard that references it is reachable on
+/// every platform (`can_self_update()` is a runtime check), and gating the
+/// constant instead made Windows builds treat it as dead code under
+/// `clippy -D warnings`.
+const SYSTEM_MANAGED_HINT: &str =
+    "this build was installed by your system package manager, so it cannot update itself; \
+     please upgrade through it instead (e.g. `yay -Syu flexclash-bin` on Arch, \
+     `sudo apt upgrade` / `sudo dnf upgrade`) and restart FlexClash";
+
 /// Lightweight update descriptor pushed to the UI.
 #[derive(Clone, Debug, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -120,6 +180,19 @@ pub async fn download_update(
 #[tauri::command]
 #[specta::specta]
 pub async fn install_update(app: AppHandle, state: State<'_, PendingUpdate>) -> Result<(), String> {
+    // (0) Refuse *before* touching the sidecar. Tearing mihomo down and only
+    //     then discovering the binary is root-owned is what used to strand
+    //     users with no proxy and a misleading "dns resolve failed" symptom.
+    //     Drop the parked bytes too so the UI can't retry into the same wall.
+    //
+    //     Windows installs always own their install dir, so the guard is a
+    //     no-op there; `cfg!` inside keeps a single code path for both
+    //     platforms instead of making clippy prove the same thing twice.
+    if !can_self_update() {
+        let _ = state.0.lock().map(|mut p| p.take());
+        return Err(format!("install failed: {SYSTEM_MANAGED_HINT}"));
+    }
+
     let (update, bytes) = state
         .0
         .lock()
@@ -136,7 +209,44 @@ pub async fn install_update(app: AppHandle, state: State<'_, PendingUpdate>) -> 
     }
     crate::core::sidecar::hard_cleanup();
 
-    update
-        .install(bytes)
-        .map_err(|e| format!("install failed: {e}"))
+    // (2b) Nothing may still own the installed `mihomo.exe` when the installer
+    //      runs: an elevated leftover holds the file mapped and Windows refuses
+    //      the overwrite with `Error opening file for writing`, which leaves the
+    //      user staring at a half-finished setup dialog. `hard_cleanup` above is
+    //      a non-elevated sweep, so anything still alive needs one UAC prompt —
+    //      and if it still survives, abort *here* (with the sidecar revived)
+    //      instead of letting the installer fail on a locked file.
+    if let Err(e) = crate::core::elevate::retire_kernel_for_install() {
+        revive_sidecar(&app).await;
+        return Err(format!("install failed: {e}"));
+    }
+
+    match update.install(bytes) {
+        Ok(()) => Ok(()),
+        // (3) The swap can still fail (disk full, signature race, read-only
+        //     filesystem). On Linux/macOS `install` returns instead of exiting,
+        //     so the kernel is already dead — bring it back before surfacing
+        //     the error, otherwise the user loses networking and reads it as a
+        //     DNS fault rather than an update fault.
+        Err(e) => {
+            revive_sidecar(&app).await;
+            Err(format!("install failed: {e}"))
+        }
+    }
+}
+
+/// Best-effort sidecar resurrection after a failed self-update.
+///
+/// The sidecar handle stays in managed state (only the child died), so a plain
+/// `start` restores proxying with the *current* binary — which is exactly what
+/// we want, since the new one never made it to disk.
+async fn revive_sidecar(app: &AppHandle) {
+    if let Some(handle) = app.try_state::<crate::core::sidecar::SidecarHandle>() {
+        let handle = handle.inner().clone();
+        // Let the old socket release the port before rebinding.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        if let Err(e) = crate::core::sidecar::start(app, handle).await {
+            eprintln!("[updater] sidecar revive after failed install failed: {e}");
+        }
+    }
 }

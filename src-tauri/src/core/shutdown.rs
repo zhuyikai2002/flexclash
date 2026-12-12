@@ -21,7 +21,6 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, Manager, Runtime, WindowEvent};
 
-use crate::core::sidecar::{self, SidecarHandle};
 use crate::proxy;
 use crate::tray;
 
@@ -105,6 +104,14 @@ fn install_window_close_hook<R: Runtime>(app: &AppHandle<R>) {
 
             // Real exit path.
             eprintln!("[shutdown] CloseRequested (real exit) — running cleanup");
+
+            // Release everything this process owns, in one place, so the close
+            // hook, the Tauri `RunEvent` handler and the Windows session-end
+            // hook can never disagree about what "exit" means: system proxy
+            // restored first (before the kernel dies, so no WinINET consumer
+            // ever sees a proxy on a closed port), then the elevated TUN kernel
+            // retired, then the sidecar killed and hard-cleaned up. Idempotent
+            // and bounded, so running it twice is harmless.
             perform_exit(&app_handle);
         }
     });
@@ -117,27 +124,19 @@ fn install_window_close_hook<R: Runtime>(app: &AppHandle<R>) {
 /// the process, so relying on the close hook would leave a headless app in the
 /// menu bar. Both callers end up here, so the ordering below only has to be
 /// right once.
+///
+/// The ordering itself lives in `selfheal::release_on_exit` (proxy restore →
+/// retire the elevated TUN kernel → sidecar kill → hard cleanup), shared with
+/// the Tauri `RunEvent::Exit` handler. Duplicating the sequence here is what
+/// previously let the two paths drift apart: an elevated kernel retired only on
+/// one of them keeps 9091/7897 forever.
 pub fn perform_exit<R: Runtime>(app: &AppHandle<R>) {
-    // (1) Restore the system proxy FIRST.
-    if let Err(e) = proxy::disable_system_proxy() {
-        eprintln!("[shutdown] WARNING: failed to restore system proxy: {e}");
-    }
+    crate::core::selfheal::release_on_exit(app);
 
-    // (2) Graceful sidecar shutdown.
-    if let Some(state) = app.try_state::<SidecarHandle>() {
-        let h = state.inner().clone();
-        if let Err(e) = h.try_kill() {
-            eprintln!("[shutdown] sidecar kill failed: {e}");
-        }
-    }
-
-    // (3) Hard cleanup fallback.
-    sidecar::hard_cleanup();
-
-    // (4) Refresh the tray icon so the last visible state in the system tray
-    //     reflects "idle" (proxy restored, sidecar gone, TUN also Off after the
-    //     proxy restore unless an elevated child is still around — in which
-    //     case update_tray_icon still picks the right state).
+    // Refresh the tray icon so the last visible state in the system tray
+    // reflects "idle" (proxy restored, sidecar gone, TUN also Off after the
+    // proxy restore unless an elevated child is still around — in which
+    // case update_tray_icon still picks the right state).
     if let Err(e) = tray::update_tray_icon(app) {
         eprintln!("[shutdown] final tray icon refresh failed: {e}");
     }

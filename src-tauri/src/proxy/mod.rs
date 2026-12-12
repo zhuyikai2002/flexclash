@@ -60,6 +60,50 @@ pub fn parse_proxy_server(s: &str) -> Option<(&str, u16)> {
     Some((h, port))
 }
 
+/// Port of a **loopback** `host:port` proxy endpoint, or `None`.
+///
+/// This is how the app recognises *its own* proxy setting: FlexClash only ever
+/// points the system proxy at a local kernel (`127.0.0.1:<mixed-port>`), so a
+/// loopback `ProxyServer` is by definition ours — and a non-loopback one
+/// belongs to somebody else and must never be touched by the self-healing
+/// paths in `core::selfheal` (see the bug it fixes: a stale `ProxyEnable=1`
+/// left behind by an unclean exit took the whole machine off the network on the
+/// next boot, and the app then *displayed* that stale registry value as "proxy
+/// is on").
+pub fn loopback_endpoint_port(server: &str) -> Option<u16> {
+    let (host, port) = parse_proxy_server(server.trim())?;
+    let host = host.trim().trim_matches(|c| c == '[' || c == ']');
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
+    is_loopback.then_some(port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognises_loopback_endpoints() {
+        assert_eq!(loopback_endpoint_port("127.0.0.1:7897"), Some(7897));
+        assert_eq!(loopback_endpoint_port("localhost:7897"), Some(7897));
+        assert_eq!(loopback_endpoint_port("[::1]:7897"), Some(7897));
+        assert_eq!(loopback_endpoint_port("  127.0.0.1:7897  "), Some(7897));
+    }
+
+    #[test]
+    fn ignores_foreign_or_malformed_servers() {
+        // A corporate proxy or a LAN address is not ours to touch.
+        assert_eq!(loopback_endpoint_port("10.0.0.5:3128"), None);
+        assert_eq!(loopback_endpoint_port("proxy.corp.example:8080"), None);
+        assert_eq!(loopback_endpoint_port("127.0.0.1"), None);
+        assert_eq!(loopback_endpoint_port(""), None);
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, specta::Type)]
 pub struct ProxyStatus {
     /// Whether the user has the system proxy enabled (ProxyEnable=1).

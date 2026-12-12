@@ -349,6 +349,44 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, handle: SidecarHandle) -> Res
         g.config_path = Some(config_path.clone());
     }
 
+    // Neutralise a leftover `tun:` block BEFORE the OS spawn.
+    //
+    // Only the UAC-elevated TUN kernel may create the WinTun device. This
+    // process is `asInvoker`, so a regular kernel booting from a config that
+    // still says `tun: enable: true` (left behind by a crash, a force-kill or a
+    // failed enable rollback) dies on `Start TUN listening error: configure tun
+    // interface: Access is denied.` and serves the host with **no** TUN — the
+    // file claims TUN is on, the UI has no way to know, and every non-WinINET
+    // client (a terminal, WSL, a game launcher) silently goes direct. That is
+    // the "terminal traffic is not proxied" report.
+    //
+    // This is the single choke point every non-TUN launch funnels through
+    // (`kernel::start`, supervisor restarts, the post-TUN-disable restart), so
+    // fixing it here makes the whole class unreachable.
+    if let Ok(raw) = std::fs::read_to_string(&config_path) {
+        if crate::config::profile::tun_block_enabled(&raw) {
+            match crate::config::profile::toggle_tun_block(
+                &raw,
+                false,
+                crate::config::profile::TunAdvanced::default(),
+            ) {
+                Ok(stripped) => {
+                    let msg = format!(
+                        "[config] stripped a leftover `tun:` block from {} — this kernel \
+                         runs non-elevated, so TUN could only ever fail (Access is denied)",
+                        config_path.display()
+                    );
+                    if let Err(e) = std::fs::write(&config_path, stripped) {
+                        eprintln!("[config] could not persist tun-strip: {e}");
+                    }
+                    handle.push_log(msg.clone());
+                    let _ = app.emit(crate::events::KERNEL_LOG, msg);
+                }
+                Err(e) => eprintln!("[config] tun-strip skipped ({e})"),
+            }
+        }
+    }
+
     // Announce config outcome via logs + event.
     match refresh {
         ConfigRefreshPayload::Created => {
@@ -562,7 +600,18 @@ pub fn hard_cleanup() {
         budget,
     );
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let outcome = crate::core::proc::run_with_timeout("pkill", &["-9", "-f", "mihomo"], budget);
+    // Narrow the match to *our* sidecar invocation. A bare `-f mihomo` matches
+    // any process whose command line mentions mihomo — including a
+    // separately-managed system service (`/usr/local/bin/mihomo -d
+    // /etc/mihomo`) that the user runs alongside FlexClash. Killing that is
+    // both destructive and confusing: their traffic silently switches daemons.
+    // The sidecar is always launched with `-d <app data>/mihomo`, so anchor on
+    // that path fragment instead.
+    let outcome = crate::core::proc::run_with_timeout(
+        "pkill",
+        &["-9", "-f", "/com.flexclash.app/mihomo"],
+        budget,
+    );
 
     match outcome {
         Ok(o) if o.timed_out => eprintln!("[shutdown] hard_cleanup helper timed out"),

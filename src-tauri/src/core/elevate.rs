@@ -150,7 +150,7 @@ mod platform {
     use std::process::Command;
 
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows::Win32::System::Threading::{
         GetExitCodeProcess, GetProcessId, TerminateProcess, WaitForSingleObject,
     };
@@ -175,7 +175,7 @@ mod platform {
     /// The bundled sidecar is `mihomo-x86_64-pc-windows-msvc.exe`, so
     /// `/IM mihomo.exe` never matched anything. Must stay in sync with
     /// `core::sidecar::hard_cleanup`, which already uses the glob.
-    const KILL_IMAGE_GLOB: &str = "mihomo*.exe";
+    pub(super) const KILL_IMAGE_GLOB: &str = "mihomo*.exe";
 
     /// `taskkill` exit code for "no running task matches that name" — a
     /// successful no-op from our point of view, not a failure.
@@ -529,10 +529,31 @@ mod platform {
         }
 
         // Name sweep. The glob is load-bearing — see KILL_IMAGE_GLOB.
+        //
+        // `taskkill`'s exit code is **not** proof of death. A target running at a
+        // higher integrity level is rejected with "access denied" while it keeps
+        // running, and when several targets match, the aggregated exit code says
+        // nothing about which ones died. That is exactly how a leftover
+        // UAC-elevated TUN kernel was reported as "terminated" while it went on
+        // holding 9091/7897, making TUN impossible to enable from a non-elevated
+        // app. So the sweep is verified against the process list before it is
+        // allowed to claim success.
         match taskkill(&["/IM", KILL_IMAGE_GLOB, "/T", "/F"]) {
             Ok(true) => {
-                lifecycle("Elevated kernel terminated via image-name sweep");
-                Ok(())
+                let survivors = living_mihomo_pids();
+                if survivors.is_empty() {
+                    lifecycle("Elevated kernel terminated via image-name sweep");
+                    Ok(())
+                } else {
+                    lifecycle(&format!(
+                        "Image-name sweep could not retire mihomo pid(s) {survivors:?} \
+                         (higher integrity level — needs administrator rights)"
+                    ));
+                    Err(AppError::Tun(format!(
+                        "mihomo is still running (pid {survivors:?}) and a non-elevated \
+                         FlexClash cannot terminate it"
+                    )))
+                }
             }
             Ok(false) => Err(AppError::Tun(format!(
                 "could not stop the elevated mihomo: taskkill found no killable target \
@@ -542,6 +563,34 @@ mod platform {
                 "could not stop the elevated mihomo: {e}"
             ))),
         }
+    }
+
+    /// Every `mihomo*.exe` process id currently alive.
+    ///
+    /// Used to verify a kill rather than trusting an exit code. A helper that
+    /// cannot run yields an empty list: "could not check" must not be reported
+    /// as "still running", because every caller re-checks the controller port
+    /// (the actual thing it cares about) afterwards.
+    pub(super) fn living_mihomo_pids() -> Vec<u32> {
+        let Ok(out) =
+            crate::core::proc::run_with_timeout("tasklist", &["/FO", "CSV", "/NH"], KILL_TIMEOUT)
+        else {
+            return Vec::new();
+        };
+        if out.timed_out {
+            return Vec::new();
+        }
+        out.stdout
+            .lines()
+            .filter_map(|line| {
+                let cols: Vec<&str> = line.split(',').map(|s| s.trim_matches('"')).collect();
+                let name = cols.first()?.to_ascii_lowercase();
+                if !(name.starts_with("mihomo") && name.ends_with(".exe")) {
+                    return None;
+                }
+                cols.get(1)?.parse::<u32>().ok()
+            })
+            .collect()
     }
 
     /// `taskkill` with a bounded budget. `Ok(true)` means the target is gone,
@@ -587,6 +636,24 @@ mod platform {
             let _ = CloseHandle(handle);
         }
         killed
+    }
+
+    /// Is the process behind `handle` still running?
+    ///
+    /// `WaitForSingleObject(h, 0)` is the non-blocking form: `WAIT_TIMEOUT`
+    /// means "still running", `WAIT_OBJECT_0` means "already exited".
+    /// Without a handle there is nothing to ask about, and an unverifiable
+    /// child must not be reported alive.
+    pub(super) fn proc_alive(handle: Option<ProcHandle>, pid: u32) -> bool {
+        let Some(h) = handle else {
+            let _ = pid;
+            return false;
+        };
+        if h.is_invalid() {
+            return false;
+        }
+        // SAFETY: `h` is a live handle we own; a zero timeout cannot block.
+        unsafe { WaitForSingleObject(h, 0) == WAIT_TIMEOUT }
     }
 }
 
@@ -1096,6 +1163,18 @@ mod platform {
         }
     }
 
+    /// Linux/macOS carry no OS handle (the `Child` lives in the registry), so
+    /// liveness is taken from the registry entry itself: a kernel that is half
+    /// way through being stopped is still "there" as far as this predicate is
+    /// concerned, and `graceful_stop` clears the registry when it is gone.
+    ///
+    /// Upstream added this alongside a macOS `graceful_stop` stub that just
+    /// returns `Ok(())`. FlexClash's macOS port has a real implementation
+    /// (shared with Linux: SIGTERM → grace → SIGKILL through `sudo -n`), so
+    /// the stub is dropped — keeping both would be a duplicate definition.
+    pub(super) fn proc_alive(_handle: Option<ProcHandle>, pid: u32) -> bool {
+        pid != 0
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn runas_exec_wait(_binary: &Path, _args: &str) -> Result<i32> {
         Err(AppError::Elevation(
@@ -1228,6 +1307,224 @@ pub fn stop_elevated_mihomo() -> Result<()> {
         Some(child) => platform::graceful_stop(child.pid, child.child, child.handle.map(|h| h.0)),
         None => platform::graceful_stop(0, None, None),
     }
+}
+
+/// Is the elevated kernel we spawned still running?
+///
+/// The TUN state machine cannot answer "is TUN up?" from the controller port:
+/// `/version` is served by *any* mihomo on 9091 — the plain sidecar, an orphan
+/// from a previous session, or a kernel that just lost a port race. A dead
+/// child plus a live `/version` is exactly how a broken TUN was reported as
+/// healthy, so the spawn result is checked directly.
+///
+/// `false` when nothing was spawned in this process (including after a
+/// successful stop, which clears the registry).
+pub fn elevated_kernel_alive() -> bool {
+    let guard = registry().lock().expect("elevated registry poisoned");
+    match guard.as_ref() {
+        Some(child) => platform::proc_alive(child.handle.as_ref().map(|h| h.0), child.pid),
+        None => false,
+    }
+}
+
+/// Kill every `mihomo*.exe` **with a UAC prompt**.
+///
+/// This is the only way a non-elevated FlexClash can retire an elevated kernel
+/// it no longer holds a handle for — the shape left behind when the app was
+/// force-killed or crashed while TUN was on: the `hProcess` from
+/// `ShellExecuteExW` died with the process, so `TerminateProcess` is no longer
+/// available and `taskkill` from an `asInvoker` app is rejected by UIPI. Without
+/// this escalation that leftover kernel owns 9091/7897 forever and TUN can
+/// never be enabled again.
+///
+/// Deliberately **not** part of the boot path: a UAC prompt at startup is
+/// indefensible. Only a user-initiated TUN enable reaches this.
+#[cfg(target_os = "windows")]
+pub fn kill_mihomo_elevated() -> Result<()> {
+    let taskkill = Path::new(r"C:\Windows\System32\taskkill.exe");
+    let args = format!("/IM {} /T /F", platform::KILL_IMAGE_GLOB);
+    let code = platform::runas_exec_wait(taskkill, &args)?;
+    // taskkill: 0 = terminated, 128 = "no running task matches" (nothing left
+    // to do). Anything else means it ran but failed.
+    if code == 0 || code == 128 {
+        Ok(())
+    } else {
+        Err(AppError::Tun(format!(
+            "elevated taskkill exited with code {code}"
+        )))
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn kill_mihomo_elevated() -> Result<()> {
+    Err(AppError::Elevation(
+        "privilege elevation is Windows-only".into(),
+    ))
+}
+
+/// Every live `mihomo*.exe` process id (empty on non-Windows, where the
+/// `pkill` sweep needs no equivalent).
+pub fn living_kernel_pids() -> Vec<u32> {
+    #[cfg(target_os = "windows")]
+    {
+        platform::living_mihomo_pids()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Guarantee no kernel survives, because the *next* step replaces the binary
+/// on disk.
+///
+/// The failure this prevents is user-visible and ugly: an installer that cannot
+/// overwrite `%LOCALAPPDATA%\FlexClash\mihomo.exe`
+/// (`Error opening file for writing`) because a UAC-elevated kernel left over
+/// from an earlier crash still has it mapped. `hard_cleanup` already ran a
+/// non-elevated sweep; whatever is still alive is higher-integrity, so the only
+/// lever left is a single UAC prompt.
+///
+/// Called right before handing control to the installer, never at boot.
+pub fn retire_kernel_for_install() -> Result<()> {
+    let before = living_kernel_pids();
+    if before.is_empty() {
+        return Ok(());
+    }
+
+    // First try the handle we may still hold: `install_update` runs in the
+    // process that spawned the TUN kernel, and `TerminateProcess` on the
+    // `ShellExecuteExW` handle crosses integrity levels on its own. That is the
+    // common case (TUN on, no crash) and it needs no UAC prompt.
+    let mut failure = stop_elevated_mihomo().err().map(|e| e.to_string());
+    for _ in 0..20 {
+        if living_kernel_pids().is_empty() {
+            lifecycle("Kernel retired through its spawn handle; install directory is free");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Only a kernel whose handle died with an earlier process is left here —
+    // a UAC prompt is then the only lever.
+    lifecycle(&format!(
+        "{} mihomo process(es) still alive before install: {:?} — requesting elevation",
+        living_kernel_pids().len(),
+        living_kernel_pids()
+    ));
+    if let Err(e) = kill_mihomo_elevated() {
+        failure = Some(match failure {
+            Some(prev) => format!("{prev}; elevated kill failed: {e}"),
+            None => format!("elevated kill failed: {e}"),
+        });
+    }
+
+    // The death is asynchronous: give the OS a moment, then re-check instead of
+    // assuming the prompt did the job.
+    for _ in 0..50 {
+        if living_kernel_pids().is_empty() {
+            lifecycle("No kernel left; the install directory is free to replace");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let left = living_kernel_pids();
+    let detail = failure.unwrap_or_else(|| "the process survived termination".to_string());
+    Err(AppError::Tun(format!(
+        "mihomo pid(s) {left:?} are still running and own the installed binary \
+         ({detail}). The installer cannot replace it. Quit FlexClash, kill \
+         mihomo.exe from an administrator terminal, then retry the update."
+    )))
+}
+
+/// Make sure nothing else owns the controller port before we launch TUN.
+///
+/// `enable()` used to spawn the elevated kernel unconditionally. If an earlier
+/// session's kernel was still holding 9091 (the elevated child is *not* in the
+/// job object, so a crash or a force-kill leaves it behind), the new child lost
+/// the port race and exited, while `wait_until_healthy` happily saw the **old**
+/// kernel's `/version` answer and declared TUN on. The result: the UI says on,
+/// the terminal goes direct, and `tun:` is never actually created.
+///
+/// So: reclaim the port first, and refuse to continue if that is impossible —
+/// a loud, actionable failure beats a silent lie. Only a kernel that is
+/// provably ours is stopped (see the ownership guard in the body).
+pub fn clear_stale_kernel(budget: Duration) -> Result<()> {
+    clear_stale_kernel_opts(budget, true)
+}
+
+/// [`clear_stale_kernel`] without the UAC escalation, for the boot path.
+///
+/// Boot reconciliation must never show a UAC prompt: the user launched the app
+/// to get their network back, not to answer a security dialog. A leftover
+/// elevated kernel found at boot is therefore reported, not escalated — the
+/// next user-initiated TUN enable does that.
+pub fn clear_stale_kernel_quiet(budget: Duration) -> Result<()> {
+    clear_stale_kernel_opts(budget, false)
+}
+
+fn clear_stale_kernel_opts(budget: Duration, allow_elevation: bool) -> Result<()> {
+    if !crate::core::selfheal::controller_served() {
+        return Ok(());
+    }
+
+    // Only ever reclaim something that is provably ours:
+    //   * we spawned it in this process (`elevated_kernel_alive`), or
+    //   * it owns the `flexclash-tun` adapter (a name nobody else uses).
+    //
+    // The `taskkill /IM mihomo*.exe` fallback below is an image-name sweep, and
+    // mihomo is also the kernel of *other* Clash clients. Killing a third-party
+    // proxy the user is happily running would be far worse than refusing to
+    // start TUN, so an unidentifiable occupant is reported instead of killed.
+    let ours = elevated_kernel_alive() || crate::core::route_guard::tun_artifacts().adapter;
+    if !ours {
+        return Err(AppError::Tun(format!(
+            "{RESERVED_CONTROLLER} is in use by another program (not this app's kernel). \
+             Quit the other Clash/mihomo client, or change its controller port, then \
+             enable TUN again."
+        )));
+    }
+
+    lifecycle("Controller port is owned by our kernel — reclaiming before TUN launch");
+
+    // First attempt: the spawn handle (instant) when this process still has one,
+    // otherwise a non-elevated `taskkill` sweep.
+    let mut failure = stop_elevated_mihomo().err().map(|e| e.to_string());
+    if crate::core::selfheal::wait_controller_released(budget / 2) {
+        lifecycle("Stale kernel released the controller port");
+        return Ok(());
+    }
+
+    if allow_elevation {
+        // Second attempt: elevate. A leftover UAC-elevated kernel answers to no
+        // non-elevated `taskkill`, and that is precisely the case that used to
+        // make "TUN can never be enabled again" permanent.
+        lifecycle("Kernel survived the non-elevated sweep — requesting elevation to terminate it");
+        match kill_mihomo_elevated() {
+            Ok(()) => {}
+            Err(e) => {
+                failure = Some(match failure {
+                    Some(prev) => format!("{prev}; elevated kill failed: {e}"),
+                    None => format!("elevated kill failed: {e}"),
+                });
+            }
+        }
+        if crate::core::selfheal::wait_controller_released(budget) {
+            lifecycle("Elevated cleanup released the controller port");
+            return Ok(());
+        }
+    }
+
+    let reason = match failure {
+        Some(e) => e,
+        None => "the owning process did not release it".to_string(),
+    };
+    Err(AppError::Tun(format!(
+        "controller port {RESERVED_CONTROLLER} is still in use: {reason}. \
+         Accept the administrator prompt (or run FlexClash once as administrator), \
+         or quit the other Clash/mihomo client, then enable TUN again."
+    )))
 }
 
 /// Friendly hint appended to TUN startup failures on Linux.

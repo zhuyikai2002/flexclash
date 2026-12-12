@@ -1,6 +1,6 @@
 [package]
 name = "flexclash"
-version = "0.6.4"
+version = "0.6.8"
 description = "FlexClash - lightweight Mihomo (Clash Meta) proxy client"
 authors = ["FlexClash Contributors"]
 edition = "2021"
@@ -133,6 +133,7 @@ winreg = "0.52"
 windows = { version = "0.58", features = [
   "Win32_Foundation",
   "Win32_Networking_WinInet",
+  "Win32_NetworkManagement_IpHelper",
   "Win32_Security",
   "Win32_System_JobObjects",
   "Win32_System_Registry",

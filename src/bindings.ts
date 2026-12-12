@@ -108,6 +108,15 @@ export const commands = {
 	 */
 	cancelSpeedTest: (group: string) => typedError<null, AppError>(__TAURI_INVOKE("cancel_speed_test", { group })),
 	/**
+	 *  Decide whether in-app self-update is legal for this process.
+	 * 
+	 *  The AppImage runtime exports `APPIMAGE` pointing at the bundle; that is the
+	 *  only layout where the updater owns the executable. Everything else on
+	 *  Linux/macOS is assumed package-managed. Windows installs are all
+	 *  self-updating (NSIS/MSI own the per-user install dir).
+	 */
+	updateMode: () => __TAURI_INVOKE<UpdateMode>("update_mode"),
+	/**
 	 *  Check GitHub's update feed for a newer release. Returns `None` when the
 	 *  current version is already the latest. Network failures are surfaced as
 	 *  readable errors — never panics, never crashes the renderer.
@@ -839,7 +848,15 @@ export type SweepResult = {
 export type SweepResultFull = {
 	/**  How many routing-table entries were removed. */
 	deleted_routes: number,
-	/**  How many virtual NICs were removed (0 on non-Windows). */
+	/**
+	 *  How many virtual NICs were neutralised (disabled) — 0 on non-Windows.
+	 * 
+	 *  Disabling, not deleting: `netsh interface delete interface` does not
+	 *  exist on Windows 11, and an administratively disabled Wintun adapter
+	 *  takes no traffic and is reused by the next TUN session. The count is
+	 *  therefore "sweeps that had to touch the adapter", and is idempotent —
+	 *  re-running the sweep reports the same single adapter rather than piling up.
+	 */
 	deleted_adapters: number,
 	/**  True when the sweep completed without raising any error. */
 	ok: boolean,
@@ -921,6 +938,20 @@ export type UpdateInfo = {
 	/**  Release body / notes, if the feed carries them. */
 	body: string | null,
 };
+
+/**
+ *  How this build of FlexClash was installed. The in-app updater can only
+ *  replace the binary when we own the file — i.e. when running from a
+ *  self-contained AppImage. Installs owned by the system package manager
+ *  (`/usr/bin` from pacman/dpkg/rpm) are root-owned and *must* be updated
+ *  through that package manager instead; attempting to overwrite them fails
+ *  with a permission error and, worse, leaves the sidecar torn down.
+ */
+export type UpdateMode = 
+/**  Running as an AppImage — the in-app updater may replace the bundle. */
+"selfUpdate" | 
+/**  Installed via a distro package manager — delegate to it. */
+"systemManaged";
 
 /* Tauri Specta runtime */
 async function typedError<T, E>(result: Promise<T>): Promise<{ status: "ok"; data: T } | { status: "error"; error: E }> {

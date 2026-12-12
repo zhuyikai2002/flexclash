@@ -64,3 +64,71 @@ pub fn relax_drag_drop_for_window(hwnd: isize) {
 pub fn relax_drag_drop_for_window(_hwnd: isize) {
     // No-op on non-Windows platforms.
 }
+
+// ---------------------------------------------------------------------------
+// Session-end hook (WM_ENDSESSION)
+// ---------------------------------------------------------------------------
+
+/// Install a `WM_ENDSESSION` subclass on the main window so the process can
+/// restore the system proxy before Windows tears it down.
+///
+/// WHY: a normal close runs `core::shutdown`'s hook, but logoff / shutdown /
+/// restart never sends `CloseRequested` — the process is simply terminated. The
+/// `ProxyEnable=1` written by "turn on the system proxy" therefore survived the
+/// session, and the next boot started with a system proxy pointing at a port
+/// nobody serves: **the machine has no network until FlexClash is opened and the
+/// toggle is flipped by hand**. This subclass is the last chance to put the
+/// registry (and therefore the next boot) back to direct.
+///
+/// `WM_ENDSESSION` (not `WM_QUERYENDSESSION`) is deliberate: a query can still
+/// be cancelled, and restoring the proxy for a shutdown that does not happen
+/// would silently drop the user's proxy mid-session.
+///
+/// Returns whether the hook was installed. Failing is non-fatal.
+#[cfg(target_os = "windows")]
+pub fn install_session_end_hook(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+
+    /// Canonical `WM_ENDSESSION`. Spelled out rather than imported so the hook
+    /// keeps compiling across `windows` crate feature tweaks.
+    const WM_ENDSESSION: u32 = 0x0016;
+    /// Unique subclass id; comctl32 keys subclasses per-HWND by this value.
+    const SUBCLASS_ID: usize = 0x4643_5345; // "FCSE"
+
+    unsafe extern "system" fn session_end_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        if msg == WM_ENDSESSION && wparam.0 != 0 {
+            // `wparam != 0` means the session is really ending. Do the release
+            // synchronously: there is no time for a spawned task, and this is
+            // the only moment the registry is still ours to write.
+            eprintln!("[shutdown] WM_ENDSESSION — releasing the system proxy");
+            crate::core::selfheal::release_on_panic();
+        }
+        // SAFETY: pass-through for every other message; required for the
+        // native window procedure to keep working (titlebar, drag, etc.).
+        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+    }
+
+    // SAFETY: the HWND belongs to our own window and stays alive for the
+    // process lifetime; the subclass proc is a plain `extern "system"` fn that
+    // does not capture anything.
+    let ok = unsafe {
+        SetWindowSubclass(HWND(hwnd as *mut _), Some(session_end_proc), SUBCLASS_ID, 0).as_bool()
+    };
+    if !ok {
+        eprintln!("[uipi] SetWindowSubclass(WM_ENDSESSION) failed for hwnd={hwnd:#x}");
+    }
+    ok
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn install_session_end_hook(_hwnd: isize) -> bool {
+    false
+}
