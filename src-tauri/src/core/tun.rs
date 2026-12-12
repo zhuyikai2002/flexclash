@@ -121,10 +121,10 @@ pub fn is_on<R: Runtime>(app: &AppHandle<R>) -> bool {
 /// Wait — bounded — for the OS-level TUN artefacts to appear after the elevated
 /// kernel reported healthy, and turn a missing one into an actionable warning.
 ///
-/// `auto-route` installs the Wintun adapter and the two split-default routes a
-/// moment *after* the controller answers, so a single immediate check would
-/// produce false alarms; three seconds is far beyond the observed install time
-/// and still short enough to keep the toggle responsive.
+/// `auto-route` publishes the adapter and the default path a moment *after* the
+/// controller answers, so a single immediate check would produce false alarms;
+/// three seconds is far beyond the observed install time and still short enough
+/// to keep the toggle responsive.
 ///
 /// Returns `Some(warning)` when the tunnel is not really carrying traffic. It
 /// does **not** fail the transition: a kernel that answers and whose TUN is
@@ -145,10 +145,10 @@ fn wait_for_tun_artifacts<R: Runtime>(app: &AppHandle<R>) -> Option<String> {
         return None;
     }
 
-    let missing = match (seen.adapter, seen.split_routes) {
-        (false, false) => "虚拟网卡 flexclash-tun 和分流路由",
+    let missing = match (seen.adapter, seen.default_path) {
+        (false, false) => "虚拟网卡 flexclash-tun 和经过 TUN 的默认路由",
         (false, true) => "虚拟网卡 flexclash-tun",
-        (true, false) => "分流路由（0.0.0.0/1 + 128.0.0.0/1）",
+        (true, false) => "经过 TUN 的默认路由（Windows 没有把公网流量发给 TUN）",
         // Unreachable: `complete()` already returned true above.
         (true, true) => "TUN 工件",
     };

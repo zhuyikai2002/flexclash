@@ -189,9 +189,16 @@ pub fn cleanup_tun_device() {
 pub struct TunArtifacts {
     /// The `flexclash-tun` Wintun adapter exists.
     pub adapter: bool,
-    /// At least one of the two split-default routes (`0.0.0.0/1`, `128.0.0.0/1`)
-    /// that `auto-route` installs is present in the live routing table.
-    pub split_routes: bool,
+    /// The host's **default path** actually goes through the tunnel.
+    ///
+    /// Not "the two split-default routes exist": mihomo on Windows may install
+    /// either the `0.0.0.0/1` + `128.0.0.0/1` pair *or* a single `0.0.0.0/0`
+    /// route with metric 0 through the adapter (observed live: `0.0.0.0/0 ->
+    /// 198.18.0.2` on `198.18.0.1`). Testing for only the pair produced a
+    /// false alarm — "TUN on but no routes" — on a tunnel that measurably
+    /// carried traffic. The question that matters is where the OS *sends*
+    /// traffic, so it is asked directly (see `default_path_is_tun`).
+    pub default_path: bool,
 }
 
 impl TunArtifacts {
@@ -199,7 +206,7 @@ impl TunArtifacts {
     /// Linux path has no `netsh`/`route` to interrogate here and must not be
     /// failed by a Windows-shaped probe.
     pub fn complete(&self) -> bool {
-        self.adapter && self.split_routes
+        self.adapter && self.default_path
     }
 }
 
@@ -211,15 +218,85 @@ pub fn tun_artifacts() -> TunArtifacts {
     {
         TunArtifacts {
             adapter: tun_adapter_present(),
-            split_routes: split_routes_present(),
+            default_path: default_path_is_tun(),
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
         TunArtifacts {
             adapter: true,
-            split_routes: true,
+            default_path: true,
         }
+    }
+}
+
+/// ifIndex of the `flexclash-tun` adapter, from a **locale-independent** column.
+///
+/// `netsh interface ipv4 show interfaces` prints the table the sweep needs, and
+/// although its headers are localised, the row we match is keyed on our own
+/// device name and the index is the first token:
+///
+/// ```text
+/// Idx     Met         MTU          State                Name
+///  15           0        1500  connected     flexclash-tun
+/// ```
+///
+/// (`route print`'s "Interface List" cannot be used for this: it prints the
+/// adapter *description*, which Wintun reports as `Meta Tunnel`, not the name we
+/// configured.)
+#[cfg(target_os = "windows")]
+fn tun_interface_index() -> Option<u32> {
+    let out = crate::core::proc::run_with_timeout(
+        "netsh",
+        &["interface", "ipv4", "show", "interfaces"],
+        SWEEP_TIMEOUT,
+    )
+    .ok()?;
+    if out.timed_out || !out.success {
+        return None;
+    }
+    out.stdout.lines().find_map(|line| {
+        if !line.contains(TUN_DEVICE_NAME) {
+            return None;
+        }
+        line.split_whitespace().next()?.parse::<u32>().ok()
+    })
+}
+
+/// Does the OS route public traffic into our adapter?
+///
+/// This asks Windows itself (`GetBestInterface`) instead of pattern-matching a
+/// route shape, so it holds whichever form `auto-route` produced, and it also
+/// tells the truth when a competing default route (a VPN, a second NIC) wins and
+/// TUN really is not carrying traffic.
+///
+/// Falls back to the routing-table heuristic if the IpHelper call is unavailable.
+#[cfg(target_os = "windows")]
+fn default_path_is_tun() -> bool {
+    use windows::Win32::NetworkManagement::IpHelper::GetBestInterface;
+
+    let Some(idx) = tun_interface_index() else {
+        return tun_default_route_present();
+    };
+    // 1.1.1.1: any public destination works, and every octet is equal so the
+    // byte-order question does not arise.
+    let mut best: u32 = 0;
+    // SAFETY: `best` is a valid out-parameter for the duration of the call.
+    let rc = unsafe { GetBestInterface(0x0101_0101, &mut best) };
+    if rc == 0 && best != 0 {
+        best == idx
+    } else {
+        tun_default_route_present()
+    }
+}
+
+/// Routing-table fallback for [`default_path_is_tun`]: is there a default route
+/// whose next hop is a mihomo TUN address?
+#[cfg(target_os = "windows")]
+fn tun_default_route_present() -> bool {
+    match crate::core::proc::run_with_timeout("route", &["print", "-4"], SWEEP_TIMEOUT) {
+        Ok(out) if out.success => !parse_auto_route_rows(&out.stdout).is_empty(),
+        _ => false,
     }
 }
 
@@ -234,15 +311,6 @@ fn tun_adapter_present() -> bool {
         _ => false,
     }
 }
-
-#[cfg(target_os = "windows")]
-fn split_routes_present() -> bool {
-    match crate::core::proc::run_with_timeout("route", &["print", "-4"], SWEEP_TIMEOUT) {
-        Ok(out) if out.success => !parse_auto_route_rows(&out.stdout).is_empty(),
-        _ => false,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Windows: routes
 // ---------------------------------------------------------------------------
@@ -287,18 +355,39 @@ pub fn parse_auto_route_rows(text: &str) -> Vec<AutoRoute> {
             continue;
         }
         let (destination, netmask, gateway) = (cols[0], cols[1], cols[2]);
+        // Two shapes are ours:
+        //   * the split-default pair `0.0.0.0/1` + `128.0.0.0/1`, and
+        //   * a single full default `0.0.0.0/0` through the adapter, which is
+        //     what mihomo actually installs on Windows (observed live:
+        //     `0.0.0.0 0.0.0.0 198.18.0.2 198.18.0.1 0`).
+        // Missing the second shape is why the sweep left the host's default
+        // route pointing into a dead Wintun adapter after a crash, and why the
+        // TUN health check cried wolf on a working tunnel.
         let is_split_default =
             (destination == "0.0.0.0" || destination == "128.0.0.0") && netmask == "128.0.0.0";
-        if !is_split_default {
+        let is_full_default = destination == "0.0.0.0" && netmask == "0.0.0.0";
+        if !(is_split_default || is_full_default) {
             continue;
         }
-        let next_hop_is_tun = gateway.starts_with("169.254.")   // Wintun link-local
-            || gateway.starts_with("10.0.0.")                    // Wintun default
-            || gateway.starts_with("192.168.")
-            || gateway.starts_with("198.18.")                    // mihomo inet4-address
-            || gateway.starts_with("198.19.")
-            || gateway == "0.0.0.0"
-            || gateway.eq_ignore_ascii_case("on-link");
+        let next_hop_is_tun = if is_full_default {
+            // Strict on purpose. A full default is the one route whose deletion
+            // takes the host off the network, and `192.168.*` / `10.*` are
+            // ordinary LAN gateways: matching them here would delete the real
+            // default route. 198.18.0.0/15 is the benchmarking block mihomo uses
+            // for its TUN address and 169.254/16 is Wintun's link-local, so
+            // neither can be a legitimate physical gateway.
+            gateway.starts_with("198.18.")
+                || gateway.starts_with("198.19.")
+                || gateway.starts_with("169.254.")
+        } else {
+            gateway.starts_with("169.254.")   // Wintun link-local
+                || gateway.starts_with("10.0.0.")                    // Wintun default
+                || gateway.starts_with("192.168.")
+                || gateway.starts_with("198.18.")                    // mihomo inet4-address
+                || gateway.starts_with("198.19.")
+                || gateway == "0.0.0.0"
+                || gateway.eq_ignore_ascii_case("on-link")
+        };
         if !next_hop_is_tun {
             continue;
         }
@@ -326,6 +415,10 @@ fn sweep_routes_windows(result: &mut SweepResultFull) -> std::io::Result<()> {
         return Ok(());
     }
     for row in parse_auto_route_rows(&out.stdout) {
+        // Delete by destination + mask + gateway. The gateway is what keeps this
+        // from touching a *different* `0.0.0.0/0` row: `route delete 0.0.0.0 mask
+        // 0.0.0.0` alone would remove every default route, including the real
+        // one, and take the host off the network.
         let del = crate::core::proc::run_with_timeout(
             "route",
             &[
@@ -333,6 +426,7 @@ fn sweep_routes_windows(result: &mut SweepResultFull) -> std::io::Result<()> {
                 row.destination.as_str(),
                 "mask",
                 row.netmask.as_str(),
+                row.gateway.as_str(),
             ],
             SWEEP_TIMEOUT,
         );
@@ -523,17 +617,64 @@ Persistent Routes:
 
     #[test]
     fn never_touches_the_real_default_route() {
-        // The host's own default route is `0.0.0.0 / 0.0.0.0`. Deleting it
-        // would take the machine off the network, so this is the one
-        // assertion that must never regress.
+        // The host's own default route is `0.0.0.0 / 0.0.0.0` via the physical
+        // gateway. Deleting it would take the machine off the network, so this is
+        // the one assertion that must never regress.
         let rows = parse_auto_route_rows(SAMPLE_ROUTE_PRINT);
-        assert!(
-            rows.iter().all(|r| r.netmask == "128.0.0.0"),
-            "a /0 default route was selected for deletion: {rows:?}"
-        );
         assert!(
             rows.iter().all(|r| r.gateway != "192.168.1.1"),
             "the real gateway was selected for deletion: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|r| r.netmask == "0.0.0.0"),
+            "a physical /0 default route was selected: {rows:?}"
+        );
+    }
+
+    /// The table observed on Windows 11 while TUN was up and measurably working
+    /// (`curl` through the tunnel returned 204 without any system proxy).
+    /// Note: **no split-default pair** — mihomo installed a single full default
+    /// with metric 0 through the adapter.
+    const LIVE_TUN_ROUTE_PRINT: &str = "\
+Interface List
+ 15...........................Meta Tunnel
+ 16...10 ff e0 cd 35 8a ......Realtek Gaming 2.5GbE Family Controller #2
+
+IPv4 Route Table
+===========================================================================
+Active Routes:
+Network Destination        Netmask          Gateway       Interface  Metric
+          0.0.0.0          0.0.0.0      192.168.0.1     192.168.0.19     25
+          0.0.0.0          0.0.0.0       198.18.0.2       198.18.0.1      0
+        127.0.0.0        255.0.0.0         On-link         127.0.0.1    331
+      192.168.0.0    255.255.255.0         On-link      192.168.0.19    281
+===========================================================================
+Persistent Routes:
+  None
+";
+
+    #[test]
+    fn parses_the_full_default_route_mihomo_actually_installs() {
+        // Regression guard: requiring the `0.0.0.0/1 + 128.0.0.0/1` pair made the
+        // sweep miss this route (so a crash left the host's default path pointing
+        // into a dead adapter) and made the TUN health check report "no routes"
+        // on a tunnel that was demonstrably carrying traffic.
+        let rows = parse_auto_route_rows(LIVE_TUN_ROUTE_PRINT);
+        assert_eq!(rows.len(), 1, "expected exactly the TUN default: {rows:?}");
+        assert_eq!(rows[0].destination, "0.0.0.0");
+        assert_eq!(rows[0].netmask, "0.0.0.0");
+        assert_eq!(rows[0].gateway, "198.18.0.2");
+    }
+
+    #[test]
+    fn a_lan_default_gateway_is_never_mistaken_for_a_full_default() {
+        // The strict whitelist for the /0 shape: 10.* and 192.168.* are ordinary
+        // LAN gateways, and matching them would delete the real default route.
+        let lan = "          0.0.0.0          0.0.0.0       192.168.1.1     192.168.1.20     25\n\
+                           0.0.0.0          0.0.0.0          10.0.0.1      10.0.0.9      10\n";
+        assert!(
+            parse_auto_route_rows(lan).is_empty(),
+            "a physical /0 default was selected for deletion"
         );
     }
 
