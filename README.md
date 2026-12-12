@@ -13,7 +13,7 @@
 [![Release](https://img.shields.io/github/v/release/zhuyikai2002/flexclash?include_prereleases&label=release)](https://github.com/zhuyikai2002/flexclash/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-0078D4?logo=windows&logoColor=white)](#平台支持)
-[![Version](https://img.shields.io/badge/release-v0.7.0-success)](https://github.com/zhuyikai2002/flexclash/releases)
+[![Version](https://img.shields.io/badge/release-v0.7.1-success)](https://github.com/zhuyikai2002/flexclash/releases)
 
 <strong>Web 前端打包 ~100 KB gzip · 待机 CPU 趋近 0% · 编译期类型强契约 · 0 警告 0 类型错误</strong>
 
