@@ -117,7 +117,9 @@
       },
       "autostart": {
         "title": "开机自启",
-        "description": "登录 Windows 时静默启动 FlexClash（普通权限，开启 TUN 时仍需 UAC）"
+        "description": "登录 Windows 时静默启动 FlexClash（普通权限，开启 TUN 时仍需 UAC）",
+        "description_macos": "登录 macOS 时静默启动 FlexClash（以当前用户身份运行，开启 TUN 需内核具备 sudo 免密规则）",
+        "hint_macos": "~/Library/LaunchAgents/flexclash.plist"
       },
       "autostart_elevated": {
         "title": "免 UAC 自启",
@@ -128,7 +130,9 @@
       "tun": {
         "title": "TUN 透明代理",
         "description": "通过 Wintun 内核驱动接管全部流量",
-        "description_linux": "通过 Linux TUN 虚拟网卡接管全部流量"
+        "description_linux": "通过 Linux TUN 虚拟网卡接管全部流量",
+        "description_macos": "通过 macOS utun 虚拟网卡接管全部流量（内核需具备 sudo 免密规则）",
+        "active_macos": "utun 虚拟网卡已接管全部流量"
       }
     },
     "outbound_mode": {
@@ -398,7 +402,7 @@
     }
   },
   "errors": {
-    "elevation_cancelled": "用户取消了 UAC 授权",
+    "elevation_cancelled": "用户取消了提权授权（UAC / sudo）",
     "elevation_failed": "提权失败: {msg}",
     "tun_failed": "TUN 模式启动失败",
     "kernel_start_failed": "内核启动失败: {msg}",

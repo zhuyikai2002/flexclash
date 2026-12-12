@@ -1,9 +1,15 @@
 // ============================================================================
 // stores/desktop.ts — Pinia store for autostart + silent launch + M9 route sweep.
 //
-// The single source of truth lives in the Windows registry; Rust reads
-// `HKCU\...\Run\FlexClash` and `SilentFlag` managed state. The store
-// mirrors the latest known values and exposes toggle / refresh actions.
+// The single source of truth is the platform login hook that
+// `tauri-plugin-autostart` owns: the `HKCU\...\Run\FlexClash` registry value
+// on Windows and `~/Library/LaunchAgents/flexclash.plist` on macOS. Rust
+// reads it (plus the `SilentFlag` managed state); the store mirrors the
+// latest known values and exposes toggle / refresh actions.
+//
+// The elevated "silent autostart" mechanism is a Windows Task Scheduler
+// feature — `taskAvailable` is false everywhere else, which hides that
+// card instead of offering a switch that cannot work.
 // ============================================================================
 
 import { defineStore } from 'pinia'

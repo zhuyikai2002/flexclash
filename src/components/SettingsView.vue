@@ -41,6 +41,7 @@ import {
 } from '@/services/desktop'
 import { useAnomaliesStore } from '@/stores/anomalies'
 import { useNoticesStore } from '@/stores/notices'
+import { isMac } from '@/utils/platform'
 import type { ResetReport } from '@/bindings'
 import ConfirmModal from '@/components/ConfirmModal.vue'
 import AutokillToggle from '@/components/AutokillToggle.vue'
@@ -69,12 +70,17 @@ const logLevel = ref<LogLevel>('info')
 const logLevelDirty = ref(false)
 
 /** TUN stack options (driver selection).  Real mihomo enum: `mixed`
- *  (WinTun + gvisor) or `gvisor` (pure userspace).  We don't write
- *  this through the config yet — it's a presentation-only preview
- *  for Phase 7; persistence will land in a follow-up.
+ *  (mixed stack) or `gvisor` (pure userspace).  We don't write this
+ *  through the config yet — it's a presentation-only preview for Phase 7;
+ *  persistence will land in a follow-up.
+ *
+ *  The system stack is WinTun on Windows but `utun` on macOS, so the
+ *  parenthetical follows the platform — the old copy sent macOS users
+ *  looking for a WinTun driver that does not exist there.
  */
+const stackHost = isMac() ? 'utun' : 'Wintun'
 const tunStacks = [
-  { value: 'mixed',  label: 'Mixed (Wintun + gVisor)', desc: 'Best compatibility (recommended)' },
+  { value: 'mixed',  label: `Mixed (${stackHost} + gVisor)`, desc: 'Best compatibility (recommended)' },
   { value: 'gvisor', label: 'gVisor (pure userspace)', desc: 'Lower CPU, no driver install' },
 ] as const
 const tunStack = ref<'mixed' | 'gvisor'>('mixed')
