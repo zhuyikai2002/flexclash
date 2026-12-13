@@ -1,50 +1,67 @@
-🚀 What's New in v0.7.1
+🔧 FlexClash v0.7.2
 
-**v0.7.1 是补发版本：内容与 v0.7.0 相同，修好了 Linux 构建，并补齐了 Linux 产物。** v0.7.0 发布时 Ubuntu 那一行在编译阶段失败，所以那次只有 Windows 与 macOS 的包。用 Linux 的话请直接取这一版。
+**补丁版本：功能与 v0.7.1 完全一致。** 改的是「TUN 起不来时能不能自己说清原因」，外加把 CI 的一笔技术债清掉。没有新功能，不需要为它改变使用习惯。
 
-## 🐧 为什么 0.7.0 的 Linux 包缺失
+## 🩺 macOS：TUN 失败时先诊断，而不是让你照抄一条过时命令
 
-托盘在 v0.7.0 从「只有 Windows 编译」扩到「Windows + macOS」，`is_active` / `icon_for` 加了平台条件编译，但唯一调用它们的 `install_impl` 漏了同样的条件。macOS 与 Windows 都能解析到，Linux 上这两个函数根本不存在：
+v0.7.1 里，TUN 启动失败只有一句话：「请授权免密 sudo」。这句话在三种完全不同的故障下都会出现，而其中两种照做也没用：
+
+- **规则是旧的**。`/etc/sudoers.d/` 里的路径是逐字匹配的，仓库或 `.app` 一挪位置，规则就全部失效。本机就踩过：规则还写着 `/Volumes/Untitled/...`，而仓库早已搬到 `/Users/rik/Projects/flexclash`。
+- **规则在，但被别的规则挡了**。`/etc/sudoers` 里一条更早的拒绝、或者文件权限不是 `0440 root:wheel`，都会让正确的规则不生效。
+- **规则没问题，是内核自己起不来**。
+
+现在失败时会先跑一次真实探针，再按结论给不同的处置建议：
 
 ```
-error[E0425]: cannot find function `is_active` in this scope
-error[E0425]: cannot find function `icon_for` in this scope
+sudo -n <内核绝对路径> -v      # 而不是 sudo -l
 ```
 
-这是**名字解析错误，不是 lint**，所以模块顶部的 `allow(dead_code)` 与 clippy 的 `-D warnings` 都拦不住。CI 也一直没发现，因为 `ci.yml` 只有一个 `windows-latest` 作业 —— Linux 只在发布时编译，而发布一旦开始就已经是公开的了。
+用 `sudo -l` 当探针是错的：它本身是需要认证的伪命令，只装了「按命令」的 NOPASSWD 规则时照样回 `a password is required`，会把一条好规则判成缺失。探的是真正要执行的那条命令，结论才对得上。
 
-修法有两层：
+顺带修的两处：
 
-1. 给 `install_impl` 与托盘那组运行时函数（菜单事件、图标事件、显示/隐藏窗口、两个状态订阅）补上与调用点一致的条件编译；`proxy/unix.rs` 的测试模块整体收口到 macOS（里面每个用例本来就已经是 macOS 专属）。
-2. **`ci.yml` 新增 `linux` 作业**（`ubuntu-22.04`）：装 TK/AppIndicator/RSVG 头文件、拉 Linux sidecar、`cargo clippy --all-targets -D warnings` + `cargo test --lib`。今后这类「只在非 Windows 平台才编不过」的问题会在 PR 阶段暴露，而不是在下次发版。
+- 旧提示只让你写内核那一行规则，漏了 `/bin/kill` 的两条 —— 照着做会得到**能连上、关不掉**：停止时要向 root 身份的内核发信号，又回去要密码。
+- 一条 `format!` 里的连续空格被压平，渲染出来是一段巨大的空隙，已经修正。
 
-## 🍎 macOS（与 v0.7.0 相同）
+## 🛠 `install-sudoers.sh --render`
 
-首个 macOS 版本，面向 macOS 26（Tahoe）：
+渲染结果取决于「以谁的身份执行」和「当前 checkout 在哪」，而写入 `/etc/sudoers.d` 需要 root。这两件事原先绑在一个交互式脚本里，于是 GUI 授权、CI 比对、跨机器审计都没有入口，只能手抄规则 —— 而手抄正是路径漂移的来源。
 
-- **Liquid Glass** 只作用于侧边栏导航层，主内容区保持不透明（`window-vibrancy 0.8.1` 的 `apply_liquid_glass`）。
-- **菜单栏状态项**用模板图，状态靠形状区分而非颜色：已连接 = 实心猫身 + 挖空眼睛，直连 = 空心轮廓 + 实心眼睛（AppKit 只读 alpha，彩色图会被压成同一个剪影）。
-- **系统代理**走 `networksetup`，HTTP/HTTPS/SOCKS 三族读写，切换前快照原值、退出时还原。
-- **TUN** 走 `sudo -n` 免密规则，无权限时直接失败而不是静默降级；僵占内核按 work_dir 精确定位后击杀，不再按进程名清扫。
-- Quit 不再依赖 `window.close()`（macOS 关最后一个窗口不退出进程），改走统一退出清理 + `app.exit(0)`。
+现在可以只渲染、不落盘：
 
-### macOS 的三个限制
+```
+./scripts/install-sudoers.sh --render /tmp/flexclash.sudoers   # 只渲染 + visudo -c
+./scripts/install-sudoers.sh                                   # 安装
+./scripts/install-sudoers.sh --check                           # 只校验现有规则
+```
 
-1. **最低 macOS 26** —— Liquid Glass 的硬要求。
-2. **未签名、未公证** —— dmg 只在构建机上能直接双击打开；换一台 Mac 需右键「打开」，或
-   ```
-   xattr -d com.apple.quarantine /Applications/FlexClash.app
-   ```
-3. **仅 Apple Silicon（arm64）**；用了 AppKit 私有 API，不能上架 Mac App Store。
+## 📖 README 补 macOS 章节
 
-## 📝 其他
+之前对 macOS 只字未提免密规则，也没说内核二进制在 macOS 上该叫什么名字。按文档走的人在开 TUN 时必然撞上 `a password is required`。现在补了内核二进制名与 sha256、免密规则的安装三步（`--check` / 安装 / 验证），以及 `aarch64.dmg` 的首次打开方式。
 
-- 版本号在 5 处（`package.json` / `package-lock.json` × 2 / `Cargo.toml` / `Cargo.lock` / `tauri.conf.json`）全部对齐 0.7.1。
-- 发布矩阵的 macOS 行用 `macos-15`：`macos-14` 镜像已被 GitHub 于 2026-11-02 退役，写它的作业会在排队阶段就被取消。
-- 新增 `macOS bundle check` 工作流（手动触发、不创建 Release），在打 tag 前验证 sidecar 拉取、打包与 dmg 产物。
-- `src-tauri/icons/icon.icns` 入库（原先被 `.gitignore` 挡着，CI 干净检出会缺图标导致 macOS 打包失败）。
-- Windows 与 Linux 的功能行为与 v0.6.8 一致。
+## ⚙️ CI：Actions 升到当前大版本
 
-## 🧪 还没验证的部分
+`checkout` / `setup-node` 原先停在 v4，GitHub 已把 Node 20 标为弃用，每轮 CI 都在日志顶部抛一条 annotation。现已升到 v7（`upload-artifact` 同步），annotation 消失。
 
-macOS 的 **TUN 实机启停（utun 创建与清理）**、**系统代理实机切换**、**菜单栏图标观感** 尚未在真机上走完一轮 —— 需要管理员口令，且当前环境无录屏权限。代码路径与打包链路已验证，功能验收请以实际使用为准。
+更关键的是 `tauri-apps/tauri-action` 从 v0 升到 v1，它把 `includeUpdaterJson` 改名成了 `uploadUpdaterJson`。这类未知输入是被**静默忽略**的 —— 拼错不会报错、步骤依旧绿，结果是发布出一个完全没有 `latest.json` 的 Release，用户端轮询 404 之后再也收不到更新。已在工作流注释里写明这个症状，防止后续回退。
+
+v1 会带来两处**预期内**的资产形态变化，不是回归：
+
+| | v0.7.1 | v0.7.2 起 |
+|---|---|---|
+| macOS 更新包 | `FlexClash_aarch64.app.tar.gz` | `FlexClash_0.7.2_aarch64.app.tar.gz` |
+| `latest.json` 的 URL | browser download URL | github.com 下载地址 |
+
+两者在清单内部都是自洽的，更新链路不受影响，只是 Release 页上的文件名看起来不同。
+
+## 🧪 验证
+
+- `cargo fmt` 干净、`cargo clippy --all-targets -D warnings` 0 告警、`cargo test --lib` **212 passed**。新增的 2 个用例锁住诊断语义（陈旧路径不得判成「已覆盖」、路径必须整 token 相等而非子串），并做过对照实验：把判定改回恒为「已覆盖」时用例确实失败。
+- `actionlint v1.7.12` 对全部工作流 0 问题；CI 在 Windows 与 Linux 两个作业上全绿。
+- 本机实测（重新渲染规则后）：`sudo -n <内核> -v` 返回 `Mihomo Meta v1.19.32 darwin arm64`；`sudo -n /bin/kill -TERM` 正常返回；`sudo -n /usr/bin/pkill` 被拒 —— 危险的通配杀死规则已从规则集中移除。
+
+## ⚠️ 仍然存在的情况
+
+- macOS 包**未签名、未公证**，且最低要求 macOS 26（Tahoe），仅 Apple Silicon。换一台 Mac 首次打开需右键「打开」，或 `xattr -d com.apple.quarantine /Applications/FlexClash.app`。
+- macOS 的 TUN 依赖一份**一次性安装的免密规则**，路径逐字匹配：仓库或 `.app` 挪位置之后必须重跑 `./scripts/install-sudoers.sh`，不要手改路径。
+- Windows 与 Linux 的行为与 v0.7.1 一致。
