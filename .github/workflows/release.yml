@@ -9,7 +9,7 @@
 #   windows-latest → x86_64-pc-windows-msvc      NSIS installer / MSI
 #   macos-15       → aarch64-apple-darwin        .dmg / .app (unsigned)
 #
-# `tauri-apps/tauri-action@v0` runs the build, creates the Release for the tag,
+# `tauri-apps/tauri-action@v1` runs the build, creates the Release for the tag,
 # and uploads every bundle it produced (plus the updater manifest). The Release
 # is a real (non-draft, non-prerelease) release: the in-app updater polls
 # `releases/latest/download/latest.json`, and GitHub's `/latest/` excludes both
@@ -37,6 +37,14 @@
 # The mihomo sidecar is `.gitignore`d and resolved by tauri-build's build script,
 # so it MUST be fetched on every run. The pinned version + digest live in
 # `.github/actions/fetch-mihomo/`, shared with `ci.yml`.
+#
+# NOTE (tauri-action v1, adopted in v0.7.2): two asset-shape changes are expected
+# and are NOT regressions. macOS updater artifacts now carry the version
+# (`FlexClash_0.7.2_aarch64.app.tar.gz`, where v0.7.1 shipped
+# `FlexClash_aarch64.app.tar.gz`), and `latest.json` URLs use the github.com
+# download URL instead of the browser download URL. The manifest is
+# self-consistent either way, so the updater itself is unaffected -- only the
+# asset listing on the Release page looks different from earlier versions.
 # ============================================================================
 
 name: Release
@@ -90,7 +98,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # Tauri's Linux build needs the WebKitGTK/AppIndicator/RSVG dev headers,
       # `patchelf` (AppImage bundling) and OpenSSL. `libappindicator3-dev` is the
@@ -108,7 +116,7 @@ jobs:
             libssl-dev
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '20'
           # package-lock.json is committed, so the npm download cache is keyed
@@ -171,7 +179,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Build, bundle and publish
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Tauri accepts either a path or the key *contents*; on CI it must be
@@ -202,7 +210,14 @@ jobs:
           # Regenerate `latest.json` from the signed bundles so the in-app
           # updater keeps working. Each matrix row contributes its platform's
           # entry; tauri-action merges them into the same release manifest.
-          includeUpdaterJson: true
+          #
+          # `uploadUpdaterJson` — v1 renamed this input from `includeUpdaterJson`.
+          # Unknown inputs are IGNORED SILENTLY (see the `bodyPath` note above),
+          # so leaving the old spelling on a v1 action would publish a release
+          # with no `latest.json` at all: the app then polls a 404 and every
+          # user silently stops receiving updates. The release step still goes
+          # green, which is what makes this the single most dangerous line here.
+          uploadUpdaterJson: true
 
       # ------------------------------------------------------------------------
       # `latest.json > notes` is EMPTY in the manifest tauri-action uploads.

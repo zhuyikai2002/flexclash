@@ -22,7 +22,7 @@
 # * No Apple code signing / notarisation: the dmg is unsigned, so Gatekeeper
 #   blocks it on any machine but the builder. Adding a Developer ID is a
 #   separate change (`APPLE_CERTIFICATE`, `APPLE_ID`, notarisation step).
-# * No Release, no `latest.json`, no updater manifest -- `includeUpdaterJson`
+# * No Release, no `latest.json`, no updater manifest -- `uploadUpdaterJson`
 #   belongs to `tauri-action`, which this workflow deliberately does not use for
 #   publishing. It still signs the updater artifacts with the same minisign key
 #   the release does, because `createUpdaterArtifacts: true` in tauri.conf.json
@@ -49,10 +49,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '20'
           cache: npm
@@ -113,7 +113,7 @@ jobs:
           echo "upd:  $upd"
 
       - name: Upload bundles
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: flexclash-macos-arm64
           if-no-files-found: error
