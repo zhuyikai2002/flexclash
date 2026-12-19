@@ -1,7 +1,7 @@
 // ============================================================================
 // services/connections.ts — M8: connection monitor service layer.
 //
-// Wraps the raw Mihomo `/connections` axios calls with:
+// Wraps the Mihomo `/connections` façade commands with:
 //   * Typed response parsing
 //   * Connection → ConnectionRow projection (flatten metadata)
 //   * Frame-to-frame byte counters used by the store to derive speed

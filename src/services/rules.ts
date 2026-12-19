@@ -2,7 +2,7 @@
 // services/rules.ts — wrapper around Mihomo `GET /rules`.
 //
 // Phase R1: rules now come from the Rust façade command
-// `get_mihomo_rules` instead of a renderer-side axios GET.
+// `get_mihomo_rules` instead of a renderer-side HTTP GET.
 // ============================================================================
 
 import { getRules } from './clash'
