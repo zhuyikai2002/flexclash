@@ -7,10 +7,11 @@
 //!
 //! Design notes
 //! ------------
-//! * The frontend subscribes to `/traffic` over its own WebSocket; the
-//!   Rust side intentionally uses a separate, lighter HTTP poll so that
-//!   "history is being written" is a property of the backend, not of
-//!   whether the UI happens to be open.
+//! * `core::ingest` already owns a `/traffic` WebSocket for the live UI
+//!   numbers, but it coalesces to whatever the renderer can paint. History
+//!   needs a fixed 5 s timebase and must keep working even if the ingest
+//!   supervisor is mid-reconnect, so this task keeps its own lightweight
+//!   poll instead of borrowing that stream.
 //! * Failures are logged and swallowed. If mihomo is down we just skip
 //!   that sample — gaps in the chart are acceptable, losing the task
 //!   thread to an unwind is not.
@@ -26,6 +27,7 @@ use std::time::Duration;
 use tauri::Emitter;
 use tauri::{AppHandle, Runtime};
 
+use crate::config::profile::RESERVED_CONTROLLER;
 use crate::error::Result;
 use crate::store::migrations;
 use crate::store::queries::HistoryDb;
@@ -40,8 +42,11 @@ pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 /// accumulate ~518k rows; running prune less often is fine.
 pub const PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
-/// Default Mihomo control endpoint (matches `sidecar::EXPECTED_CONTROLLER_PORT`).
-pub const MIHOMO_TRAFFIC_URL: &str = "http://127.0.0.1:9091/traffic";
+/// Mihomo's live-traffic endpoint. Built from the shared controller address so
+/// a port change cannot leave one of the two copies stale.
+pub fn traffic_url() -> String {
+    format!("http://{RESERVED_CONTROLLER}/traffic")
+}
 
 #[derive(Debug, thiserror::Error)]
 enum SampleError {
@@ -111,8 +116,9 @@ async fn sample_loop<R: Runtime>(handle: SamplerHandle, db: HistoryDb, app: AppH
             return;
         }
     };
+    let url = traffic_url();
     while !handle.cancel.load(Ordering::SeqCst) {
-        match fetch_and_record(&client, &db).await {
+        match fetch_and_record(&client, &db, &url).await {
             Ok(()) => {}
             Err(e) => {
                 let _ = app.emit(
@@ -129,9 +135,10 @@ async fn sample_loop<R: Runtime>(handle: SamplerHandle, db: HistoryDb, app: AppH
 async fn fetch_and_record(
     client: &reqwest::Client,
     db: &HistoryDb,
+    url: &str,
 ) -> std::result::Result<(), SampleError> {
     let resp = client
-        .get(MIHOMO_TRAFFIC_URL)
+        .get(url)
         .send()
         .await
         .map_err(|e| SampleError::Unreachable(e.to_string()))?;

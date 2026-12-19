@@ -158,7 +158,10 @@ export function useKernelDataPump(opts: UseKernelDataPumpOptions) {
   watch(
     [() => kernel.availability, documentVisible, gates],
     () => sync(),
-    { immediate: true, deep: true },
+    // `gates` is a computed array: every dependency change produces a new
+    // array, so the reference check is enough. A deep traversal would only
+    // walk the booleans again.
+    { immediate: true },
   )
 
   function stop(): void {

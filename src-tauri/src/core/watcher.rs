@@ -6,9 +6,15 @@
 // the snapshot into its stores; it no longer needs background timers /
 // probes for kernel health, system-proxy state, or outbound mode.
 //
-// Collection strategy (all cheap, all local):
+// Collection strategy:
 //   * kernel_online        — from the sidecar lifecycle state (no probe).
-//   * system_proxy_active  — platform registry/gsettings read (µs-scale).
+//   * system_proxy_active  — platform query, deliberately once every
+//                            `PROXY_POLL_TICKS` seconds rather than every
+//                            tick: on macOS this shells out to `networksetup`
+//                            (and `route`), far too expensive for 1 Hz over
+//                            the life of the process. External changes show
+//                            up with a few seconds of lag; the in-app toggle
+//                            still updates immediately via its own command.
 //   * current_mode         — GET /configs `mode` (only while online).
 //
 // SCOPE — what this deliberately does NOT do any more
@@ -37,6 +43,9 @@ pub const APP_STATE_SYNC: &str = "app-state://sync";
 
 const TICK: Duration = Duration::from_secs(1);
 const HTTP_TIMEOUT: Duration = Duration::from_millis(800);
+/// System-proxy state is polled once every N one-second ticks. See the module
+/// docs for why this is not part of the 1 Hz loop.
+const PROXY_POLL_TICKS: u64 = 5;
 
 fn http() -> &'static reqwest::Client {
     static C: OnceLock<reqwest::Client> = OnceLock::new();
@@ -80,18 +89,30 @@ pub fn spawn_state_watcher<R: Runtime>(app: &AppHandle<R>, sidecar: SidecarHandl
 
     tauri::async_runtime::spawn(async move {
         let mut mode = String::from("rule");
+        let mut proxy_active = false;
+        let mut ticks: u64 = 0;
 
         loop {
             tokio::time::sleep(TICK).await;
+            ticks = ticks.wrapping_add(1);
 
             // `effective_state` folds in TUN ownership: while the elevated
             // TUN kernel serves the controller it counts as online even though
             // the regular sidecar handle is `Stopped`.
             let online =
                 crate::core::sidecar::effective_state(&app, &sidecar) == KernelState::Running;
-            let proxy_active = crate::proxy::query_system_proxy_status()
-                .map(|s| s.enabled)
-                .unwrap_or(false);
+
+            // Off the runtime thread: a wedged `networksetup` can block for
+            // its whole 5 s budget (three calls per query on macOS). A failed
+            // query keeps the previous value rather than reporting "off".
+            if ticks % PROXY_POLL_TICKS == 0 {
+                if let Ok(Some(status)) =
+                    tauri::async_runtime::spawn_blocking(crate::proxy::query_system_proxy_status)
+                        .await
+                {
+                    proxy_active = status.enabled;
+                }
+            }
 
             if online {
                 if let Some(m) = fetch_mode().await {
