@@ -53,9 +53,6 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = ["tray-icon", "image-png", "macos-private-api"] }
 tauri-plugin-shell    = "2"
-tauri-plugin-fs       = "2"
-tauri-plugin-http     = "2"
-tauri-plugin-process  = "2"
 tauri-plugin-dialog   = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-clipboard-manager = "2"

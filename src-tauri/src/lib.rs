@@ -63,9 +63,10 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_fs::init())
-        .plugin(tauri_plugin_http::init())
-        .plugin(tauri_plugin_process::init())
+        // fs / http / process are deliberately absent: neither the frontend
+        // nor `src/` calls them, and each registered plugin widens the IPC
+        // surface. `shell` (sidecar), `dialog`, `autostart` and
+        // `clipboard-manager` are still in use.
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
