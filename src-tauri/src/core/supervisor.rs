@@ -299,6 +299,51 @@ async fn handle_crash<R: Runtime>(
             } => (delay, attempt, consecutive),
         };
 
+        // A config that parses but that mihomo rejects at boot (bad rule
+        // provider URL, unsupported field) crashes again on the very next
+        // attempt. On the *second* crash of a burst, swap in
+        // `config.yaml.last-good` before retrying: otherwise every remaining
+        // attempt runs the same doomed config and the breaker trips with the
+        // user left on a dead kernel.
+        //
+        // Deliberately not on the first crash: a one-off crash (OOM, a
+        // transient port conflict) should not silently switch the user's
+        // profile. Two consecutive crashes within the window is the point
+        // where "the config is the problem" is the better hypothesis.
+        if consecutive >= 2 {
+            match crate::core::sidecar::work_dir_for(app) {
+                Ok(dir) => {
+                    let storage = crate::config::profile::ProfileStorage::new(&dir);
+                    match crate::config::profile::rollback_to_last_good(&storage) {
+                        Ok(Some(meta)) => {
+                            let who = meta.profile_name.unwrap_or_else(|| "default config".into());
+                            log(
+                                app,
+                                format!(
+                                    "[supervisor] repeated crash — restored last-good config ({who}); next retry will use it"
+                                ),
+                            );
+                            let _ = app.emit(
+                                crate::events::PROFILE_LIST_CHANGED,
+                                meta.profile_id.unwrap_or_default(),
+                            );
+                        }
+                        Ok(None) => {
+                            log(
+                                app,
+                                "[supervisor] repeated crash — no last-good snapshot to restore",
+                            );
+                        }
+                        Err(e) => log(app, format!("[supervisor] last-good rollback failed: {e}")),
+                    }
+                }
+                Err(e) => log(
+                    app,
+                    format!("[supervisor] work dir unavailable for rollback: {e}"),
+                ),
+            }
+        }
+
         // `Recovering` is a transient state: the kernel is down but a
         // supervised relaunch is already scheduled. The renderer treats it as
         // "transitioning", not an error (see the store's hysteresis).

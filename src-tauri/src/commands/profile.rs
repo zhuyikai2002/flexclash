@@ -37,6 +37,8 @@ pub enum ReloadStatus {
     Staged,
     /// mihomo is running; reload failed AND restart fallback also failed.
     Failed,
+    /// The active config was rolled back to the last known-good snapshot.
+    RolledBack,
 }
 
 // ============================================================================
@@ -248,9 +250,25 @@ pub async fn update_subscription<R: Runtime>(
                 Err(e) => {
                     if crate::core::tun::owns_ports(&app) {
                         let msg = format!(
-                            "[subscription] reload after update failed ({e}); TUN owns the kernel — restart suppressed"
+                            "[subscription] reload after update failed ({e}); TUN owns the kernel — rolling back"
                         );
                         let _ = app.emit(crate::events::KERNEL_LOG, &msg);
+                        return Ok(match rollback_active_config(&app, &storage).await {
+                            Ok(detail) => {
+                                let _ =
+                                    app.emit(crate::events::PROFILE_LIST_CHANGED, meta.id.clone());
+                                ReloadResult {
+                                    status: ReloadStatus::RolledBack,
+                                    detail: format!("reload: {e}; {detail}"),
+                                }
+                            }
+                            Err(rb) => ReloadResult {
+                                status: ReloadStatus::Failed,
+                                detail: format!(
+                                    "reload: {e}; restart suppressed (TUN active); rollback: {rb}"
+                                ),
+                            },
+                        });
                     } else {
                         let msg =
                             format!("[subscription] reload after update failed ({e}); restarting");
@@ -265,6 +283,26 @@ pub async fn update_subscription<R: Runtime>(
                             });
                         }
                     }
+                    // Both reload and restart rejected the new config: it is
+                    // on disk (the subscription itself succeeded) but must not
+                    // stay active, or the next cold start would fail too.
+                    let _ = app.emit(
+                        crate::events::KERNEL_LOG,
+                        "[subscription] turning back to the last known-good config",
+                    );
+                    return Ok(match rollback_active_config(&app, &storage).await {
+                        Ok(detail) => {
+                            let _ = app.emit(crate::events::PROFILE_LIST_CHANGED, meta.id.clone());
+                            ReloadResult {
+                                status: ReloadStatus::RolledBack,
+                                detail,
+                            }
+                        }
+                        Err(rb) => ReloadResult {
+                            status: ReloadStatus::Failed,
+                            detail: format!("rollback failed: {rb}"),
+                        },
+                    });
                 }
             }
         }
@@ -334,12 +372,23 @@ pub async fn set_active_profile<R: Runtime>(
             //    ports, or the restart would fight the elevated kernel.
             if crate::core::tun::owns_ports(&app) {
                 let msg = format!(
-                    "[profile] reload via API failed ({e}); TUN owns the kernel — restart suppressed"
+                    "[profile] reload via API failed ({e}); TUN owns the kernel — rolling back"
                 );
                 let _ = app.emit(crate::events::KERNEL_LOG, &msg);
-                return Ok(ReloadResult {
-                    status: ReloadStatus::Failed,
-                    detail: format!("reload: {e}; restart suppressed (TUN active)"),
+                return Ok(match rollback_active_config(&app, &storage).await {
+                    Ok(detail) => {
+                        let _ = app.emit(crate::events::PROFILE_LIST_CHANGED, meta.id.clone());
+                        ReloadResult {
+                            status: ReloadStatus::RolledBack,
+                            detail: format!("reload: {e}; {detail}"),
+                        }
+                    }
+                    Err(rb) => ReloadResult {
+                        status: ReloadStatus::Failed,
+                        detail: format!(
+                            "reload: {e}; restart suppressed (TUN active); rollback: {rb}"
+                        ),
+                    },
                 });
             }
             let msg = format!("[profile] reload via API failed ({e}); restarting kernel");
@@ -355,11 +404,22 @@ pub async fn set_active_profile<R: Runtime>(
                     })
                 }
                 Err(e2) => {
-                    let msg = format!("[profile] restart fallback failed: {e2}");
+                    let msg = format!(
+                        "[profile] restart fallback failed: {e2}; restoring last-good config"
+                    );
                     let _ = app.emit(crate::events::KERNEL_LOG, &msg);
-                    Ok(ReloadResult {
-                        status: ReloadStatus::Failed,
-                        detail: format!("reload: {e}; restart: {e2}"),
+                    Ok(match rollback_active_config(&app, &storage).await {
+                        Ok(detail) => {
+                            let _ = app.emit(crate::events::PROFILE_LIST_CHANGED, meta.id.clone());
+                            ReloadResult {
+                                status: ReloadStatus::RolledBack,
+                                detail: format!("reload: {e}; restart: {e2}; {detail}"),
+                            }
+                        }
+                        Err(rb) => ReloadResult {
+                            status: ReloadStatus::Failed,
+                            detail: format!("reload: {e}; restart: {e2}; rollback failed: {rb}"),
+                        },
                     })
                 }
             }
@@ -370,6 +430,53 @@ pub async fn set_active_profile<R: Runtime>(
 // ============================================================================
 // Helpers
 // ============================================================================
+
+/// Restore `config.yaml.last-good` and make the kernel run it again.
+///
+/// Called only after both `PUT /configs` and a kernel restart failed, and on
+/// the TUN branch where a restart is impossible. Returns a human-readable
+/// detail for `ReloadResult`; `Err` means there was nothing to roll back to
+/// (or the restored config also failed, which should not happen because
+/// `last-good` is only written from a file that parsed).
+async fn rollback_active_config<R: Runtime>(
+    app: &AppHandle<R>,
+    storage: &ProfileStorage,
+) -> Result<String, String> {
+    let meta = profile_ops::rollback_to_last_good(storage)
+        .map_err(|e| format!("rollback write failed: {e}"))?
+        .ok_or_else(|| "no last-good snapshot available".to_string())?;
+
+    let who = meta
+        .profile_name
+        .clone()
+        .unwrap_or_else(|| "default config".to_string());
+    let restored = format!("[profile] restored last-good config ({who})");
+    let _ = app.emit(crate::events::KERNEL_LOG, restored.clone());
+
+    let path = storage.active_config().to_string_lossy().into_owned();
+    match reload_via_controller(&path).await {
+        Ok(()) => {
+            let detail = format!("{restored}; reload ok");
+            let _ = app.emit(crate::events::KERNEL_LOG, detail.clone());
+            Ok(detail)
+        }
+        Err(reload_err) => {
+            if crate::core::tun::owns_ports(app) {
+                return Err(format!(
+                    "{restored}; reload: {reload_err}; restart suppressed (TUN active)"
+                ));
+            }
+            let sidecar = app.state::<SidecarHandle>();
+            let handle = (*sidecar).clone();
+            sidecar::restart(app, handle)
+                .await
+                .map_err(|e| format!("{restored}; reload: {reload_err}; restart: {e}"))?;
+            let detail = format!("{restored}; restart ok");
+            let _ = app.emit(crate::events::KERNEL_LOG, detail.clone());
+            Ok(detail)
+        }
+    }
+}
 
 fn storage_for<R: Runtime>(app: &AppHandle<R>) -> CmdResult<ProfileStorage> {
     let work_dir = sidecar::work_dir_for(app)?;

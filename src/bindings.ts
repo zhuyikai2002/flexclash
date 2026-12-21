@@ -769,7 +769,9 @@ export type ReloadStatus =
 /**  mihomo is not running; the active yaml has been staged for next start. */
 "staged" | 
 /**  mihomo is running; reload failed AND restart fallback also failed. */
-"failed";
+"failed" | 
+/**  The active config was rolled back to the last known-good snapshot. */
+"rolled_back";
 
 export type ResetReport = {
 	/**  Items removed (for the success modal). */

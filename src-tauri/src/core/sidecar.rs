@@ -500,7 +500,7 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, handle: SidecarHandle) -> Res
     // Also serves as a sanity check that CORS allow-origins made it into
     // the rendered config (grep the user's mihomo log later if not).
     let boot_msg = format!(
-        "[sidecar] mihomo up — RESTful API on http://127.0.0.1:{EXPECTED_CONTROLLER_PORT} (CORS: *)",
+        "[sidecar] mihomo up — RESTful API on http://127.0.0.1:{EXPECTED_CONTROLLER_PORT} (CORS: allow-list; auth: bearer)",
     );
     handle.push_log(boot_msg.clone());
     let _ = app.emit(crate::events::KERNEL_LOG, boot_msg);

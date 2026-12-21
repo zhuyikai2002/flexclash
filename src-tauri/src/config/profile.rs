@@ -170,6 +170,20 @@ impl ProfileStorage {
         self.profiles_dir.join(id).join("config.yaml")
     }
 
+    /// `<work_dir>/config.yaml.last-good` — the last active config that
+    /// parsed cleanly. Written *before* every replacement, so a bad profile
+    /// can always be rolled back without asking the user to fix anything.
+    pub fn last_good_config(&self) -> PathBuf {
+        sibling(&self.active_config, "last-good")
+    }
+
+    /// Which profile `last_good_config` came from, so rollback can also
+    /// restore `index.json`'s `active_id` instead of leaving the UI claiming
+    /// a profile that is not what the kernel runs.
+    pub fn last_good_meta_file(&self) -> PathBuf {
+        sibling(&self.active_config, "last-good.json")
+    }
+
     /// Create `profiles/` if missing. Idempotent.
     pub fn ensure_dirs(&self) -> Result<(), AppError> {
         fs::create_dir_all(&self.profiles_dir).map_err(|e| {
@@ -312,9 +326,33 @@ pub fn get_active_profile(storage: &ProfileStorage) -> Result<Option<ProfileMeta
     Ok(idx.profiles.into_iter().find(|p| p.id == active_id))
 }
 
-/// Mark a profile active in the index AND copy its yaml to the active path
+/// Which profile a `last-good` snapshot came from.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LastGoodMeta {
+    pub profile_id: Option<String>,
+    pub profile_name: Option<String>,
+    pub saved_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Mark a profile active in the index AND write its yaml to the active path
 /// (the file mihomo is started with). The Tauri command is responsible for
 /// then calling `reloadConfig` on the running mihomo.
+///
+/// **Staged, not copied.** The new bytes go to a sibling temp file, are
+/// fsynced, and only then `rename`d over `config.yaml`. A crash between parse
+/// and rename therefore leaves the previous config intact — the failure mode
+/// this replaces was "a malformed subscription is copied over the active
+/// config, mihomo refuses to boot, and the old config is gone".
+///
+/// A yaml that does not parse is rejected *before* anything is written: the
+/// caller gets `Err` and `config.yaml` keeps its bytes. Profiles written by
+/// this app always pass `patch_and_sanitize_yaml` on save, so this only fires
+/// for a hand-edited or corrupted file.
+///
+/// Before replacing the active config, the current one is snapshotted as
+/// `config.yaml.last-good` (see [`rollback_to_last_good`]). That snapshot is
+/// only taken when the current file parses, so a broken file is never
+/// promoted to "known good".
 pub fn activate_profile(storage: &ProfileStorage, id: &str) -> Result<ProfileMeta, AppError> {
     let mut idx = storage.read_index()?;
     let Some(meta) = idx.profiles.iter().find(|p| p.id == id).cloned() else {
@@ -327,26 +365,152 @@ pub fn activate_profile(storage: &ProfileStorage, id: &str) -> Result<ProfileMet
             src.display()
         )));
     }
+
     // Re-sanitise on activation so the fix lands immediately instead of on
     // the next restart: profiles written by older builds still carry a
     // subscription's inbound port, and mihomo would otherwise keep starting
     // on 7890 (or fail outright when another client already holds it).
-    //
-    // Best effort — a yaml we cannot parse is still copied through
-    // untouched so mihomo itself reports the real error.
-    if let Ok(raw) = fs::read_to_string(&src) {
-        if let Ok(refreshed) = patch_and_sanitize_yaml(&raw) {
-            if refreshed != raw {
-                let _ = fs::write(&src, refreshed.as_bytes());
-            }
-        }
+    let raw = fs::read_to_string(&src)
+        .map_err(|e| AppError::Io(format!("read {}: {e}", src.display())))?;
+    let refreshed = patch_and_sanitize_yaml(&raw).map_err(|e| {
+        AppError::Config(format!(
+            "profile '{}' is not a valid config, active config left untouched: {e}",
+            meta.name
+        ))
+    })?;
+    if refreshed != raw {
+        let _ = fs::write(&src, refreshed.as_bytes());
     }
 
-    fs::copy(&src, storage.active_config())
-        .map_err(|e| AppError::Io(format!("copy profile -> active config: {e}")))?;
+    // Snapshot the *current* config before it is replaced. Failing here must
+    // not block activation: the worst case is one activation without a
+    // rollback point, which is still better than refusing to switch.
+    if let Err(e) = save_last_good(storage) {
+        eprintln!("[profile] last-good snapshot skipped: {e}");
+    }
+
+    write_atomic(storage.active_config(), refreshed.as_bytes())?;
     idx.active_id = Some(id.to_string());
     storage.write_index(&idx)?;
     Ok(meta)
+}
+
+/// Snapshot the active config as the rollback target.
+///
+/// Returns `false` when there is nothing to snapshot (missing file), when the
+/// file does not parse, or when it is already byte-identical to the snapshot.
+pub fn save_last_good(storage: &ProfileStorage) -> Result<bool, AppError> {
+    let raw = match fs::read_to_string(storage.active_config()) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if apply_controller_auth_yaml(&raw).is_err() {
+        return Ok(false);
+    }
+    let dest = storage.last_good_config();
+    if fs::read_to_string(&dest).is_ok_and(|old| old == raw) {
+        return Ok(false);
+    }
+    write_atomic(&dest, raw.as_bytes())?;
+
+    let idx = storage.read_index().unwrap_or_default();
+    let active_meta = idx
+        .active_id
+        .as_deref()
+        .and_then(|id| idx.profiles.iter().find(|p| p.id == id))
+        .map(|p| (p.id.clone(), p.name.clone()));
+    let meta = LastGoodMeta {
+        profile_id: active_meta.as_ref().map(|(id, _)| id.clone()),
+        profile_name: active_meta.as_ref().map(|(_, name)| name.clone()),
+        saved_at: chrono::Utc::now(),
+    };
+    // Best effort: the yaml is what recovery needs; the id only keeps the UI
+    // honest.
+    if let Ok(body) = serde_json::to_vec_pretty(&meta) {
+        let _ = write_atomic(&storage.last_good_meta_file(), &body);
+    }
+    Ok(true)
+}
+
+/// Restore `config.yaml.last-good` over the active config and point
+/// `index.json` back at the profile it came from.
+///
+/// Returns the restored snapshot's metadata, or `None` when no usable
+/// snapshot exists. Used by:
+///   * `commands::profile` after reload *and* restart both fail;
+///   * `core::supervisor` on the first crash of a burst (a config that boots
+///     and immediately dies is the other way a bad profile manifests).
+pub fn rollback_to_last_good(storage: &ProfileStorage) -> Result<Option<LastGoodMeta>, AppError> {
+    let raw = match fs::read_to_string(storage.last_good_config()) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    // A corrupt snapshot is useless; refuse rather than write garbage.
+    if apply_controller_auth_yaml(&raw).is_err() {
+        return Ok(None);
+    }
+    write_atomic(storage.active_config(), raw.as_bytes())?;
+
+    let meta: Option<LastGoodMeta> = fs::read_to_string(storage.last_good_meta_file())
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+
+    let mut idx = storage.read_index()?;
+    let restored_id = meta
+        .as_ref()
+        .and_then(|m| m.profile_id.clone())
+        .filter(|id| idx.profiles.iter().any(|p| p.id == *id));
+    if idx.active_id != restored_id {
+        idx.active_id = restored_id;
+        storage.write_index(&idx)?;
+    }
+    Ok(meta)
+}
+
+/// `path`'s parent + `config.yaml.<suffix>`, or `path.<suffix>` when it has
+/// no parent (only possible for a bare relative path in tests).
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config.yaml".to_string());
+    path.with_file_name(format!("{name}.{suffix}"))
+}
+
+/// Write `bytes` to `path` atomically: sibling temp file, fsync, rename.
+///
+/// The temp file lives in the same directory so `rename` stays atomic even
+/// across the mount points a user can create inside the app data dir. On
+/// Windows the rename replaces the destination (`MoveFileEx` with
+/// `MOVEFILE_REPLACE_EXISTING`), which is safe for a file mihomo only ever
+/// reads.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
+    use std::io::Write as _;
+
+    let tmp = path.with_file_name(format!(
+        "{}.tmp",
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "config.yaml".to_string())
+    ));
+    {
+        let mut file = fs::File::create(&tmp)
+            .map_err(|e| AppError::Io(format!("create {}: {e}", tmp.display())))?;
+        file.write_all(bytes)
+            .map_err(|e| AppError::Io(format!("write {}: {e}", tmp.display())))?;
+        file.sync_all()
+            .map_err(|e| AppError::Io(format!("fsync {}: {e}", tmp.display())))?;
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        AppError::Io(format!(
+            "rename {} -> {}: {e}",
+            tmp.display(),
+            path.display()
+        ))
+    })?;
+    Ok(())
 }
 
 // ----------------------------------------------------------------------------
@@ -582,9 +746,7 @@ pub fn ensure_controller_auth(path: &std::path::Path) -> Result<bool, AppError> 
     };
     let (out, changed) = apply_controller_auth_yaml(&raw)?;
     if changed {
-        let tmp = path.with_extension("yaml.tmp");
-        fs::write(&tmp, out.as_bytes())?;
-        fs::rename(&tmp, path)?;
+        write_atomic(path, out.as_bytes())?;
     }
     Ok(changed)
 }
@@ -1227,6 +1389,158 @@ mod tun_yaml_tests {
 /// to surface subscription fetch progress.
 pub fn log<S: Into<String>>(app: &tauri::AppHandle, line: S) {
     let _ = app.emit(KERNEL_LOG, line.into());
+}
+
+#[cfg(test)]
+mod last_good_tests {
+    use super::*;
+
+    const GOOD: &str = "mode: rule\nproxies:\n  - name: a\n    type: ss\n";
+    const OTHER: &str = "mode: rule\nproxies:\n  - name: b\n    type: ss\n";
+    const BAD: &str = "mode: rule\nproxies: [unclosed\n";
+
+    fn temp_storage() -> (PathBuf, ProfileStorage) {
+        let dir = std::env::temp_dir().join(format!(
+            "flexclash-lastgood-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = ProfileStorage::new(&dir);
+        storage.ensure_dirs().unwrap();
+        (dir, storage)
+    }
+
+    fn write_hand_edited_profile(storage: &ProfileStorage, id: &str, yaml: &str) -> String {
+        let path = storage.profile_yaml(id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, yaml).unwrap();
+        let meta = ProfileMeta {
+            id: id.to_string(),
+            name: id.to_string(),
+            url: String::new(),
+            node_count: 0,
+            updated_at: Utc::now(),
+            file_path: path.to_string_lossy().into_owned(),
+            used_bytes: None,
+            remaining_bytes: None,
+            total_bytes: None,
+            expire_at: None,
+        };
+        storage.upsert_meta(meta).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn activation_snapshots_the_previous_config() {
+        let (dir, storage) = temp_storage();
+        std::fs::write(storage.active_config(), GOOD).unwrap();
+
+        let meta = save_profile(
+            &storage,
+            None,
+            "kitchen".into(),
+            GOOD.to_string(),
+            String::new(),
+        )
+        .unwrap();
+        activate_profile(&storage, &meta.id).unwrap();
+
+        let last_good = std::fs::read_to_string(storage.last_good_config()).unwrap();
+        assert_eq!(
+            last_good, GOOD,
+            "the config being replaced must become the rollback target"
+        );
+        let active = std::fs::read_to_string(storage.active_config()).unwrap();
+        assert!(
+            active.contains("external-controller: 127.0.0.1:9091"),
+            "active config was not sanitised:\n{active}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn malformed_profile_never_touches_the_active_config() {
+        let (dir, storage) = temp_storage();
+        std::fs::write(storage.active_config(), GOOD).unwrap();
+        write_hand_edited_profile(&storage, "broken", BAD);
+
+        let err = activate_profile(&storage, "broken").unwrap_err();
+        assert!(
+            err.to_string().contains("not a valid config"),
+            "unexpected error: {err}"
+        );
+        // The whole point: a yaml that does not parse must not reach the
+        // file mihomo boots from.
+        assert_eq!(
+            std::fs::read_to_string(storage.active_config()).unwrap(),
+            GOOD
+        );
+        assert!(
+            !storage.last_good_config().exists(),
+            "a broken config must not be promoted to last-good"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rollback_restores_bytes_and_index() {
+        let (dir, storage) = temp_storage();
+        std::fs::write(storage.active_config(), GOOD).unwrap();
+
+        let first = save_profile(
+            &storage,
+            None,
+            "first".into(),
+            GOOD.to_string(),
+            String::new(),
+        )
+        .unwrap();
+        activate_profile(&storage, &first.id).unwrap();
+
+        let second = save_profile(
+            &storage,
+            None,
+            "second".into(),
+            OTHER.to_string(),
+            String::new(),
+        )
+        .unwrap();
+        activate_profile(&storage, &second.id).unwrap();
+        assert!(std::fs::read_to_string(storage.active_config())
+            .unwrap()
+            .contains("name: b"));
+
+        let restored = rollback_to_last_good(&storage)
+            .unwrap()
+            .expect("snapshot written by the second activation");
+        assert_eq!(restored.profile_id.as_deref(), Some(first.id.as_str()));
+
+        let active = std::fs::read_to_string(storage.active_config()).unwrap();
+        assert!(active.contains("name: a"), "bytes not restored:\n{active}");
+        assert_eq!(
+            get_active_profile(&storage).unwrap().unwrap().id,
+            first.id,
+            "index.json must point back at the restored profile"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rollback_without_snapshot_is_a_no_op() {
+        let (dir, storage) = temp_storage();
+        std::fs::write(storage.active_config(), GOOD).unwrap();
+
+        assert!(rollback_to_last_good(&storage).unwrap().is_none());
+        assert_eq!(
+            std::fs::read_to_string(storage.active_config()).unwrap(),
+            GOOD
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 #[cfg(test)]
