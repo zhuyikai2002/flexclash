@@ -65,12 +65,26 @@ pub struct ConnectionsSnapshot {
     pub download_total: u64,
     #[serde(default, rename = "uploadTotal")]
     pub upload_total: u64,
-    #[serde(default)]
+    /// `null` with zero live connections — **not** a missing key.
+    ///
+    /// `#[serde(default)]` alone only covers an absent field, so a bare
+    /// `..."connections":null...` (what mihomo actually sends on an idle
+    /// kernel) failed to deserialize and blanked the whole monitor.
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub connections: Vec<ConnectionInfo>,
 }
 
+/// Accept both `null` and a missing key as "no connections".
+fn null_as_empty<'de, D>(deserializer: D) -> std::result::Result<Vec<ConnectionInfo>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Vec<ConnectionInfo>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// One live connection (`tunnel/statistic/tracker.go::TrackerInfo`).
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Type)]
+#[serde(rename_all = "camelCase")]
 pub struct ConnectionInfo {
     pub id: String,
     /// Present for nearly every connection, but mihomo leaves it `null` for a
@@ -98,7 +112,8 @@ pub struct ConnectionInfo {
 ///
 /// Field renames are explicit because mihomo's JSON keys are not uniformly
 /// camelCase (`sourceIP`, `destinationPort`, `processPath`, `sniffHost` …).
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Type)]
+#[serde(rename_all = "camelCase")]
 pub struct ConnectionMetadata {
     #[serde(default)]
     pub network: String,
@@ -372,6 +387,304 @@ pub async fn kill_by_filter(filter: &ConnectionFilter) -> Result<KillReport> {
     }
 
     Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// Delta channel
+// ---------------------------------------------------------------------------
+//
+// Mihomo's `/connections` only speaks in full snapshots: every change re-sends
+// all live connections (10k rows ≈ 3–5 MB of JSON). Polling that at 1–2 Hz and
+// shipping the raw string to the renderer means re-parsing and re-projecting
+// every row on the UI thread for a handful of real changes.
+//
+// This cache keeps the previous snapshot on the Rust side and answers with the
+// difference, so the renderer's cost is O(changed) instead of O(total). It is
+// deliberately *stateful*: a `seq` is handed out with every reply, and a client
+// that presents a stale `seq` gets a full frame instead of a delta (a missed
+// frame must never leave the UI diverged from the kernel).
+
+/// What changed since the caller's last `seq`.
+#[derive(Clone, Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionsDelta {
+    /// Monotonic sequence of this reply; pass it back as `since`.
+    pub seq: u64,
+    /// `Some` when the caller is too far behind: the whole live set, in which
+    /// case `ups`/`removes` are empty and the client should replace its rows.
+    pub full: Option<Vec<ConnectionInfo>>,
+    /// New or changed connections (byte counters moved, rule re-matched, …).
+    pub ups: Vec<ConnectionInfo>,
+    /// Ids that are no longer live.
+    pub removes: Vec<String>,
+    /// Totals are always sent: they change every frame even when no row does.
+    pub upload_total: u64,
+    pub download_total: u64,
+    /// Live connection count, so the UI does not have to recount.
+    pub total: usize,
+}
+
+#[derive(Default)]
+struct DeltaCache {
+    seq: u64,
+    live: std::collections::HashMap<String, ConnectionInfo>,
+}
+
+static DELTA_CACHE: std::sync::Mutex<Option<DeltaCache>> = std::sync::Mutex::new(None);
+
+/// Diff `snapshot` against the cached one and advance the sequence.
+///
+/// `since == Some(previous seq)` yields a delta; anything else (first call, a
+/// skipped poll, a kernel restart) yields a full frame. Ordering inside a delta
+/// is sorted by id so the renderer's row order is reproducible, which keeps the
+/// "identical frame" hash stable.
+pub fn delta_from_snapshot(snapshot: ConnectionsSnapshot, since: Option<u64>) -> ConnectionsDelta {
+    let mut guard = DELTA_CACHE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let cache = guard.get_or_insert_with(DeltaCache::default);
+    compute_delta(cache, snapshot, since)
+}
+
+/// The actual diff, against an explicit cache.
+///
+/// Tests each get their own `DeltaCache`: the process-global one would make
+/// them race (cargo runs them in parallel) and depend on execution order.
+fn compute_delta(
+    cache: &mut DeltaCache,
+    snapshot: ConnectionsSnapshot,
+    since: Option<u64>,
+) -> ConnectionsDelta {
+    let previous_seq = cache.seq;
+    let incremental = previous_seq > 0 && since == Some(previous_seq);
+
+    let upload_total = snapshot.upload_total;
+    let download_total = snapshot.download_total;
+
+    let mut incoming = std::collections::HashMap::with_capacity(snapshot.connections.len());
+    for info in snapshot.connections {
+        incoming.insert(info.id.clone(), info);
+    }
+
+    let mut ups = Vec::new();
+    let mut removes = Vec::new();
+    if incremental {
+        for (id, info) in &incoming {
+            if cache.live.get(id) != Some(info) {
+                ups.push(info.clone());
+            }
+        }
+        for id in cache.live.keys() {
+            if !incoming.contains_key(id) {
+                removes.push(id.clone());
+            }
+        }
+        ups.sort_by(|a, b| a.id.cmp(&b.id));
+        removes.sort();
+    }
+
+    cache.seq = previous_seq + 1;
+    cache.live = incoming;
+
+    let total = cache.live.len();
+    let full = if incremental {
+        None
+    } else {
+        let mut all: Vec<ConnectionInfo> = cache.live.values().cloned().collect();
+        all.sort_by(|a, b| a.id.cmp(&b.id));
+        Some(all)
+    };
+
+    ConnectionsDelta {
+        seq: cache.seq,
+        full,
+        ups,
+        removes,
+        upload_total,
+        download_total,
+        total,
+    }
+}
+
+#[cfg(test)]
+mod delta_tests {
+    use super::*;
+
+    /// Each test owns its cache, so parallel execution cannot interleave.
+    fn cache() -> DeltaCache {
+        DeltaCache::default()
+    }
+
+    fn info(id: &str, up: u64) -> ConnectionInfo {
+        ConnectionInfo {
+            id: id.to_string(),
+            metadata: None,
+            upload: up,
+            download: 0,
+            start: String::new(),
+            chains: Vec::new(),
+            rule: String::new(),
+            rule_payload: String::new(),
+            provider_chains: Vec::new(),
+        }
+    }
+
+    fn snap(conns: Vec<ConnectionInfo>) -> ConnectionsSnapshot {
+        ConnectionsSnapshot {
+            upload_total: 10,
+            download_total: 20,
+            connections: conns,
+        }
+    }
+
+    #[test]
+    fn first_call_is_always_full() {
+        let mut c = cache();
+        let d = compute_delta(&mut c, snap(vec![info("a", 1)]), None);
+        let full = d.full.expect("first frame must be full");
+        assert_eq!(full.len(), 1);
+        assert!(d.ups.is_empty() && d.removes.is_empty());
+        assert_eq!(d.total, 1);
+    }
+
+    #[test]
+    fn following_the_seq_yields_only_changes() {
+        let mut c = cache();
+        let first = compute_delta(&mut c, snap(vec![info("a", 1), info("b", 2)]), None);
+
+        // Same rows, one counter moved: exactly one ups, no removes.
+        let second = compute_delta(
+            &mut c,
+            snap(vec![info("a", 5), info("b", 2)]),
+            Some(first.seq),
+        );
+        assert!(second.full.is_none(), "a follower must get a delta");
+        assert_eq!(second.ups.len(), 1);
+        assert_eq!(second.ups[0].id, "a");
+        assert!(second.removes.is_empty());
+
+        // A vanished row becomes a remove.
+        let third = compute_delta(&mut c, snap(vec![info("a", 5)]), Some(second.seq));
+        assert!(third.full.is_none());
+        assert!(third.ups.is_empty(), "unchanged rows must not be resent");
+        assert_eq!(third.removes, vec!["b".to_string()]);
+    }
+
+    #[test]
+    fn a_stale_seq_forces_a_full_frame() {
+        let mut c = cache();
+        let first = compute_delta(&mut c, snap(vec![info("a", 1)]), None);
+        let _skipped = compute_delta(&mut c, snap(vec![info("a", 2)]), Some(first.seq));
+
+        // Presenting the *first* seq again means one frame was lost.
+        let late = compute_delta(&mut c, snap(vec![info("a", 3)]), Some(first.seq));
+        assert!(
+            late.full.is_some(),
+            "a client that missed a frame must be resynchronised, not patched"
+        );
+        assert!(late.ups.is_empty() && late.removes.is_empty());
+    }
+
+    /// A byte-for-byte response captured from a live mihomo 1.19 kernel.
+    ///
+    /// The hand-written case above documents intent; this one pins the actual
+    /// JSON, including fields we ignore (`sourceGeoIP`, `inboundUser`, …) and
+    /// the `providerChains: [""]` shape that a stricter type would reject.
+    #[test]
+    fn parses_a_captured_controller_response() {
+        let raw = include_str!("../../tests/fixtures/controller-connections.json");
+        let snapshot: ConnectionsSnapshot =
+            serde_json::from_str(raw).expect("captured frame must parse");
+        assert_eq!(snapshot.connections.len(), 1);
+
+        let c = &snapshot.connections[0];
+        let meta = c.metadata.as_ref().expect("metadata present");
+        assert_eq!(meta.network, "tcp");
+        assert_eq!(meta.kind, "HTTP");
+        assert_eq!(meta.host, "example.com");
+        assert_eq!(meta.destination_port, "80");
+        assert_eq!(meta.inbound_name, "DEFAULT-MIXED");
+        assert_eq!(meta.remote_destination, "104.20.23.154");
+        assert_eq!(c.chains, vec!["DIRECT".to_string()]);
+
+        let d = compute_delta(&mut cache(), snapshot, None);
+        let full = d.full.expect("first frame is full");
+        assert_eq!(full.len(), 1);
+        assert_eq!(d.total, 1);
+    }
+
+    /// The controller's real field names (`sourceIP`, `processPath`,
+    /// `rulePayload`) must keep deserialising now that the struct also
+    /// serialises with `rename_all = "camelCase"` for the UI.
+    ///
+    /// Real output from an idle kernel: `"connections": null`. The monitor
+    /// must render "nothing connected", not an error banner.
+    #[test]
+    fn tolerates_a_null_connections_array() {
+        let snapshot: ConnectionsSnapshot = serde_json::from_str(
+            r#"{"downloadTotal":0,"uploadTotal":0,"connections":null,"memory":0}"#,
+        )
+        .expect("null must deserialize to an empty list");
+        assert!(snapshot.connections.is_empty());
+        let d = compute_delta(&mut cache(), snapshot, None);
+        assert!(d.full.expect("full frame").is_empty());
+        assert_eq!(d.total, 0);
+    }
+
+    #[test]
+    fn parses_the_controller_shape_and_reports_it() {
+        let raw = r#"{
+            "downloadTotal": 4096,
+            "uploadTotal": 2048,
+            "connections": [{
+                "id": "c1",
+                "metadata": {
+                    "network": "tcp",
+                    "type": "HTTP",
+                    "sourceIP": "192.168.1.5",
+                    "destinationIP": "93.184.216.34",
+                    "sourcePort": "51514",
+                    "destinationPort": "443",
+                    "host": "example.com",
+                    "process": "curl",
+                    "processPath": "/usr/bin/curl",
+                    "sniffHost": "example.com"
+                },
+                "upload": 100,
+                "download": 200,
+                "start": "2026-12-22T00:00:00Z",
+                "chains": ["Proxy", "HK-01"],
+                "rule": "DOMAIN-SUFFIX,example.com,Proxy",
+                "rulePayload": "example.com",
+                "providerChains": []
+            }]
+        }"#;
+        let snapshot: ConnectionsSnapshot = serde_json::from_str(raw).unwrap();
+        let mut c = cache();
+        let d = compute_delta(&mut c, snapshot, None);
+        let full = d.full.expect("first call is full");
+        assert_eq!(full.len(), 1);
+        let c = &full[0];
+        let meta = c.metadata.as_ref().expect("metadata parsed");
+        assert_eq!(meta.host, "example.com");
+        assert_eq!(meta.source_ip, "192.168.1.5");
+        assert_eq!(meta.destination_port, "443");
+        assert_eq!(meta.process_path, "/usr/bin/curl");
+        assert_eq!(c.chains, vec!["Proxy".to_string(), "HK-01".to_string()]);
+        assert_eq!(c.rule_payload, "example.com");
+        assert_eq!(d.upload_total, 2048);
+        assert_eq!(d.download_total, 4096);
+    }
+
+    #[test]
+    fn totals_survive_a_delta_with_no_row_changes() {
+        let mut c = cache();
+        let first = compute_delta(&mut c, snap(vec![info("a", 1)]), None);
+        let second = compute_delta(&mut c, snap(vec![info("a", 1)]), Some(first.seq));
+        assert_eq!(second.upload_total, 10);
+        assert_eq!(second.download_total, 20);
+        assert!(second.ups.is_empty() && second.removes.is_empty());
+    }
 }
 
 #[cfg(test)]

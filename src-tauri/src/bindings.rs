@@ -88,6 +88,7 @@ pub fn builder() -> Builder<tauri::Wry> {
             crate::commands::mihomo::select_mihomo_proxy,
             crate::commands::mihomo::get_mihomo_proxy_delay,
             crate::commands::mihomo::get_mihomo_connections,
+            crate::commands::mihomo::get_connections_delta,
             crate::commands::mihomo::kill_connection,
             crate::commands::mihomo::kill_connections_by,
             crate::commands::mihomo::close_all_mihomo_connections,

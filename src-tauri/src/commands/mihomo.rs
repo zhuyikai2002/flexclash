@@ -332,6 +332,32 @@ pub async fn get_mihomo_connections() -> CmdResult<String> {
     .map(|v| v.to_string())
 }
 
+/// Poll-friendly connection feed.
+///
+/// Returns only what changed since `since`, or the whole live set when the
+/// caller is new or has fallen behind (see `core::connections`). The previous
+/// implementation shipped mihomo's raw JSON string across IPC on every poll,
+/// so a 10k-connection pool cost megabytes per frame and a full re-projection
+/// on the UI thread for a handful of real changes.
+#[tauri::command]
+#[specta::specta]
+pub async fn get_connections_delta(
+    since: Option<u64>,
+) -> CmdResult<crate::core::connections::ConnectionsDelta> {
+    let value = mihomo_request(
+        reqwest::Method::GET,
+        "/connections",
+        None,
+        DEFAULT_TIMEOUT_MS,
+    )
+    .await?;
+    let snapshot: crate::core::connections::ConnectionsSnapshot = serde_json::from_value(value)
+        .map_err(|e| crate::error::AppError::Mihomo(format!("parse /connections: {e}")))?;
+    Ok(crate::core::connections::delta_from_snapshot(
+        snapshot, since,
+    ))
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn kill_connection(id: String) -> CmdResult<()> {

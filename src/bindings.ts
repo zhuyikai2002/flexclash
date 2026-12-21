@@ -47,6 +47,16 @@ export const commands = {
 	/**  GET /proxies/{name}/delay?url=…&timeout=… */
 	getMihomoProxyDelay: (name: string, url: string | null, timeoutMs: number | null) => typedError<string, AppError>(__TAURI_INVOKE("get_mihomo_proxy_delay", { name, url, timeoutMs })),
 	getMihomoConnections: () => typedError<string, AppError>(__TAURI_INVOKE("get_mihomo_connections")),
+	/**
+	 *  Poll-friendly connection feed.
+	 * 
+	 *  Returns only what changed since `since`, or the whole live set when the
+	 *  caller is new or has fallen behind (see `core::connections`). The previous
+	 *  implementation shipped mihomo's raw JSON string across IPC on every poll,
+	 *  so a 10k-connection pool cost megabytes per frame and a full re-projection
+	 *  on the UI thread for a handful of real changes.
+	 */
+	getConnectionsDelta: (since: number | null) => typedError<ConnectionsDelta, AppError>(__TAURI_INVOKE("get_connections_delta", { since })),
 	killConnection: (id: string) => typedError<null, AppError>(__TAURI_INVOKE("kill_connection", { id })),
 	/**
 	 *  Kill every connection matching a typed `ConnectionFilter` — fetch the
@@ -444,6 +454,66 @@ export type ConnectionFilter = {
 	proxy: string | null,
 	/**  Match the destination IP (exact) or `IP:port` (prefix). */
 	destination: string | null,
+};
+
+/**  One live connection (`tunnel/statistic/tracker.go::TrackerInfo`). */
+export type ConnectionInfo = {
+	id: string,
+	/**
+	 *  Present for nearly every connection, but mihomo leaves it `null` for a
+	 *  bare handful (e.g. some early bootstrap sockets), so it is optional and
+	 *  a filter over metadata-only fields simply cannot match such a row.
+	 */
+	metadata?: ConnectionMetadata | null,
+	upload?: number,
+	download?: number,
+	start?: string,
+	chains?: string[],
+	rule?: string,
+	rulePayload?: string,
+	providerChains?: string[],
+};
+
+/**
+ *  `constant/metadata.go::Metadata` — the strongly-typed filter source.
+ * 
+ *  Field renames are explicit because mihomo's JSON keys are not uniformly
+ *  camelCase (`sourceIP`, `destinationPort`, `processPath`, `sniffHost` …).
+ */
+export type ConnectionMetadata = {
+	network?: string,
+	type?: string,
+	sourceIP?: string,
+	destinationIP?: string,
+	sourcePort?: string,
+	destinationPort?: string,
+	host?: string,
+	sniffHost?: string,
+	process?: string,
+	processPath?: string,
+	dnsMode?: string,
+	remoteDestination?: string,
+	inboundName?: string,
+};
+
+/**  What changed since the caller's last `seq`. */
+export type ConnectionsDelta = {
+	/**  Monotonic sequence of this reply; pass it back as `since`. */
+	seq: number,
+	/**
+	 *  `Some` when the caller is too far behind: the whole live set, in which
+	 *  case `ups`/`removes` are empty and the client should replace its rows.
+	 */
+	full: ConnectionInfo[] | null,
+	/**  New or changed connections (byte counters moved, rule re-matched, …). */
+	ups: ConnectionInfo[],
+	/**  Ids that are no longer live. */
+	removes: string[],
+	/**  Totals are always sent: they change every frame even when no row does. */
+	uploadTotal: number,
+	downloadTotal: number,
+	/**  Live connection count, so the UI does not have to recount. */
+	total: number,
 };
 
 /**

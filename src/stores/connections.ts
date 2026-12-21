@@ -17,16 +17,25 @@ import {
   dropAllConnections,
   dropConnection,
   dropConnectionsBy,
-  fetchConnections,
+  fetchConnectionsDelta,
   filterByHost,
   filterByProxy,
   filterByRule,
   hashConnections,
   projectConnection,
 } from '@/services/connections'
-import type { Connection, ConnectionRow } from '@/types/clash'
+import type { ConnectionRow } from '@/types/clash'
 import type { KillReport } from '@/bindings'
 import { useNoticesStore } from '@/stores/notices'
+
+/**
+ * `rows` index by id, kept outside the reactive state.
+ *
+ * A delta frame updates a handful of rows; finding them with `findIndex` would
+ * be O(n) per row and turn a 10k-row pool into quadratic work per poll. The map
+ * is rebuilt only on a full frame or after removals.
+ */
+const rowIndex = new Map<string, number>()
 
 export type PollIntervalMs = 1000 | 2000 | 5000
 
@@ -48,6 +57,8 @@ interface ConnectionsState {
   busy: boolean
   /** Hash of the last fully-projected snapshot, used to skip identical frames. */
   lastContentHash: string
+  /** Sequence of the last delta frame, echoed back so Rust can diff. */
+  seq: number | null
   /** True after the first fetch resolves. */
   initialised: boolean
   /**
@@ -76,6 +87,7 @@ export const useConnectionsStore = defineStore('connections', {
     isPaused: false,
     busy: false,
     lastContentHash: '',
+    seq: null,
     initialised: false,
     stale: false,
   }),
@@ -116,48 +128,79 @@ export const useConnectionsStore = defineStore('connections', {
   },
 
   actions: {
-    /** Pull one snapshot, project, derive speeds, swap array. */
+    /** Pull one frame: patch the changed rows, or replace everything on a
+     *  full frame. Rust does the diffing (see `core::connections`). */
     async refresh(): Promise<void> {
       if (this.busy) return
       this.busy = true
       try {
-        const snap = await fetchConnections()
+        const delta = await fetchConnectionsDelta(this.seq)
         const now = Date.now()
         const dt = this.lastSnapshotAt ? now - this.lastSnapshotAt : 0
         this.lastSnapshotAt = now
         this.lastFetchAt = now
+        this.seq = delta.seq
 
-        // 空值安全：Mihomo 在冷启动/异常时可能返回 null / undefined
-        // 的 `connections` 字段，严禁假定它总是可迭代。
-        const raw = (snap as { connections?: unknown } | null)?.connections
-        const connections: Connection[] = Array.isArray(raw)
-          ? (raw as Connection[])
-          : []
+        if (delta.full) {
+          // First frame, or we fell behind: rebuild from scratch.
+          const projected: ConnectionRow[] = []
+          for (const c of delta.full) {
+            projected.push(projectConnection(c))
+          }
+          deriveSpeeds(projected, this.previousCounters, dt)
 
-        // Project and derive per-row speed in place.
-        const projected: ConnectionRow[] = []
-        for (const c of connections) {
-          projected.push(projectConnection(c))
+          const live = new Set<string>()
+          rowIndex.clear()
+          for (let i = 0; i < projected.length; i++) {
+            live.add(projected[i].id)
+            rowIndex.set(projected[i].id, i)
+          }
+          for (const id of Array.from(this.previousCounters.keys())) {
+            if (!live.has(id)) this.previousCounters.delete(id)
+          }
+
+          // Hash-based skip: identical frame (no new traffic, no new conns)
+          // means no UI re-render. We markRaw the elements so per-row fields
+          // are never proxied.
+          const h = hashConnections(projected)
+          if (h !== this.lastContentHash) {
+            this.rows = projected.map((r) => markRaw(r))
+            this.lastContentHash = h
+          }
+        } else if (delta.ups.length > 0 || delta.removes.length > 0) {
+          // O(changed): copy the array once, then patch by index.
+          let rows = this.rows.slice()
+          for (const c of delta.ups) {
+            const row = projectConnection(c)
+            deriveSpeeds([row], this.previousCounters, dt)
+            const i = rowIndex.get(row.id)
+            if (i === undefined) {
+              rowIndex.set(row.id, rows.length)
+              rows.push(markRaw(row))
+            } else {
+              rows[i] = markRaw(row)
+            }
+          }
+          if (delta.removes.length > 0) {
+            const gone = new Set(delta.removes)
+            const kept: ConnectionRow[] = []
+            for (const r of rows) {
+              if (!gone.has(r.id)) kept.push(r)
+            }
+            rows = kept
+            rowIndex.clear()
+            for (let i = 0; i < rows.length; i++) rowIndex.set(rows[i].id, i)
+            for (const id of gone) this.previousCounters.delete(id)
+          }
+          this.rows = rows
+          // The patched frame is authoritative; make the next full frame
+          // replace rather than be skipped by a stale hash.
+          this.lastContentHash = ''
         }
-        deriveSpeeds(projected, this.previousCounters, dt)
-        // Drop counters for vanished connections.
-        const live = new Set(projected.map((r) => r.id))
-        for (const id of Array.from(this.previousCounters.keys())) {
-          if (!live.has(id)) this.previousCounters.delete(id)
-        }
 
-        // Hash-based skip: identical frame (no new traffic, no new conns)
-        // means no UI re-render. We markRaw the elements so per-row fields
-        // are never proxied.
-        const h = hashConnections(projected)
-        if (h !== this.lastContentHash) {
-          this.rows = projected.map((r) => markRaw(r))
-          this.lastContentHash = h
-        }
-
-        this.totalConnections = connections.length
-        this.uploadTotal = snap.uploadTotal || 0
-        this.downloadTotal = snap.downloadTotal || 0
+        this.totalConnections = delta.total
+        this.uploadTotal = delta.uploadTotal
+        this.downloadTotal = delta.downloadTotal
         useNoticesStore().clearSource('connections')
         this.initialised = true
         this.stale = false
@@ -194,8 +237,8 @@ export const useConnectionsStore = defineStore('connections', {
      *  rejects (older mihomo), re-throw and roll back the flag. */
     async closeOne(id: string): Promise<void> {
       const before = this.rows
-      const idx = before.findIndex((r) => r.id === id)
-      if (idx >= 0) {
+      const idx = rowIndex.get(id) ?? -1
+      if (idx >= 0 && idx < before.length) {
         const next = before.slice()
         next[idx] = markRaw({ ...next[idx], closing: true })
         this.rows = next
@@ -207,8 +250,8 @@ export const useConnectionsStore = defineStore('connections', {
       } catch (e) {
         // Roll back the optimistic flag.
         const cur = this.rows
-        const j = cur.findIndex((r) => r.id === id)
-        if (j >= 0) {
+        const j = rowIndex.get(id) ?? -1
+        if (j >= 0 && j < cur.length) {
           const next = cur.slice()
           next[j] = markRaw({ ...next[j], closing: false })
           this.rows = next
@@ -255,9 +298,11 @@ export const useConnectionsStore = defineStore('connections', {
     /** Wipe in-memory counters. Call when leaving the tab. */
     reset(): void {
       this.rows = []
+      rowIndex.clear()
       this.previousCounters.clear()
       this.lastSnapshotAt = null
       this.lastContentHash = ''
+      this.seq = null
       this.searchKeyword = ''
       this.selectedPolicyFilter = ''
       this.stale = false

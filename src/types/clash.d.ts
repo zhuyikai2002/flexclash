@@ -152,17 +152,6 @@ export interface Connection {
   metadata?: ConnectionMetadata
 }
 
-export interface ConnectionsResponse {
-  /** Cumulative download bytes across all active connections. */
-  downloadTotal: number
-  /** Cumulative upload bytes across all active connections. */
-  uploadTotal: number
-  /** Connection-count limiter info. */
-  connections: Connection[]
-  /** Optional: total byte stats (only on /connections?withdetail=1 or ws). */
-  memory?: number
-}
-
 /**
  * Flat row used by the dashboard virtual list. The store holds rows as
  * `shallowRef<ConnectionRow[]>` so we hand-roll the speed derivative on

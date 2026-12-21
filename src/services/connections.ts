@@ -7,18 +7,30 @@
 //   * Frame-to-frame byte counters used by the store to derive speed
 // ============================================================================
 
+import { commands } from '@/bindings'
 import {
   closeAllConnections,
-  getConnections,
   killConnection,
   killConnectionsBy,
 } from '@/services/clash'
+import { unwrap } from '@/utils/tauri-bridge'
 import type { Connection, ConnectionRow } from '@/types/clash'
-import type { ConnectionFilter, KillReport } from '@/bindings'
+import type {
+  ConnectionFilter,
+  ConnectionInfo,
+  ConnectionsDelta,
+  KillReport,
+} from '@/bindings'
 
-/** Pull the active connection list from Mihomo. */
-export async function fetchConnections() {
-  return await getConnections()
+/** Pull one delta frame: only what changed since `since`, or the whole live
+ *  set when `since` is null or the caller missed a frame.
+ *
+ *  Rust owns the diff, so a 10k-connection pool no longer ships its entire
+ *  JSON across IPC on every poll. */
+export async function fetchConnectionsDelta(
+  since: number | null,
+): Promise<ConnectionsDelta> {
+  return await unwrap(await commands.getConnectionsDelta(since))
 }
 
 /** Drop a single connection by id. Throws if mihomo does not support
@@ -58,16 +70,20 @@ export async function dropAllConnections(): Promise<void> {
 }
 
 /** Project a raw `Connection` into a flat `ConnectionRow` for the UI. */
-export function projectConnection(c: Connection): ConnectionRow {
+export function projectConnection(c: Connection | ConnectionInfo): ConnectionRow {
   const meta = c.metadata
-  const host = (meta?.host || c.host || c.dstIP || c.dst || '').trim()
+  // `ConnectionInfo` (the delta payload) only carries `metadata`; the older
+  // flat fields exist on the hand-authored `Connection` type and are read as
+  // an optional fallback so one projection serves both shapes.
+  const legacy = c as Partial<Connection>
+  const host = (meta?.host || legacy.host || legacy.dstIP || legacy.dst || '').trim()
   const process = (meta?.process || '').trim()
   const processPath = (meta?.processPath || '').trim()
-  const src = c.src || (meta ? `${meta.sourceIP}:${meta.sourcePort}` : '')
-  const dst = c.dst || (meta ? `${meta.destinationIP}:${meta.destinationPort}` : '')
-  const sourceIP = meta?.sourceIP || c.srcIP || ''
+  const src = legacy.src || (meta ? `${meta.sourceIP}:${meta.sourcePort}` : '')
+  const dst = legacy.dst || (meta ? `${meta.destinationIP}:${meta.destinationPort}` : '')
+  const sourceIP = meta?.sourceIP || legacy.srcIP || ''
   const sourcePort = meta?.sourcePort || ''
-  const destinationIP = meta?.destinationIP || c.dstIP || ''
+  const destinationIP = meta?.destinationIP || legacy.dstIP || ''
   const destinationPort = meta?.destinationPort || ''
   const chains = Array.isArray(c.chains) ? c.chains : []
   const policy = chains.length ? chains[chains.length - 1] : ''
@@ -82,8 +98,8 @@ export function projectConnection(c: Connection): ConnectionRow {
     sourcePort,
     destinationIP,
     destinationPort,
-    network: (meta?.network || c.network || 'tcp') as ConnectionRow['network'],
-    type: (meta?.type || c.type || 'Unknown') as ConnectionRow['type'],
+    network: (meta?.network || legacy.network || 'tcp') as ConnectionRow['network'],
+    type: (meta?.type || legacy.type || 'Unknown') as ConnectionRow['type'],
     chains,
     rule: c.rule || '',
     policy,

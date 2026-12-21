@@ -17,7 +17,6 @@ import { commands, type ConnectionFilter, type KillReport } from '@/bindings'
 import { guardInTauri, isTauri, unwrap, type CmdResult } from '@/utils/tauri-bridge'
 import type {
   Config,
-  ConnectionsResponse,
   MihomoVersion,
   ProxiesResponse,
   Proxy,
@@ -140,12 +139,6 @@ export async function selectProxy(group: string, name: string): Promise<Proxy> {
 // ============================================================================
 // Connections
 // ============================================================================
-
-export async function getConnections(): Promise<ConnectionsResponse> {
-  guardInTauri('get_mihomo_connections')
-  const v = await getJson(commands.getMihomoConnections())
-  return v as unknown as ConnectionsResponse
-}
 
 export async function closeAllConnections(): Promise<void> {
   guardInTauri('close_all_mihomo_connections')
