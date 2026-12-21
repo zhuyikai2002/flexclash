@@ -167,8 +167,9 @@ where
     loop {
         let started = Instant::now();
         // The controller requires the shared secret on the upgrade request.
-        // A `?token=` query would work too, but headers keep the value out of
-        // any URL that a future log line might print.
+        // Only `Authorization` is accepted — mihomo ignores `?token=` for
+        // `/traffic` (verified: 401 with a valid secret in the query), so the
+        // header is not merely the tidier option, it is the working one.
         let mut request = match url.as_str().into_client_request() {
             Ok(request) => request,
             Err(e) => {
