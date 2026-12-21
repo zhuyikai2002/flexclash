@@ -22,7 +22,10 @@ use windows::Win32::Networking::WinInet::{
 use winreg::enums::*;
 use winreg::RegKey;
 
-use super::{parse_proxy_server, ProxyStatus, DEFAULT_PROXY_OVERRIDE, POST_WRITE_SETTLE};
+use super::{
+    endpoint, keep_previous_if_ours, parse_proxy_server, ProxySnapshot, ProxyStatus, WindowsProxy,
+    DEFAULT_PROXY_OVERRIDE, POST_WRITE_SETTLE, SNAPSHOT_VERSION,
+};
 
 const INTERNET_SETTINGS_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
@@ -30,25 +33,81 @@ const INTERNET_SETTINGS_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion
 // Public surface
 // ---------------------------------------------------------------------------
 
+/// Read the three values FlexClash may overwrite.
+///
+/// `ProxyOverride` is included on purpose: writing our default bypass list
+/// over an organisation's `*.corp.example` is a silent policy break, and the
+/// only way to undo it is to have saved it first.
+fn read_registry(key: &RegKey) -> WindowsProxy {
+    WindowsProxy {
+        enabled: key.get_value("ProxyEnable").unwrap_or(0),
+        server: key.get_value("ProxyServer").unwrap_or_default(),
+        override_rules: key.get_value("ProxyOverride").unwrap_or_default(),
+    }
+}
+
+fn write_registry(key: &RegKey, state: &WindowsProxy) -> Result<(), String> {
+    // Order matters on some Windows versions: server + bypass BEFORE the
+    // enable flip, or WinINET can briefly observe a half-configured state.
+    key.set_value("ProxyServer", &state.server)
+        .map_err(|e| format!("set ProxyServer: {e}"))?;
+    key.set_value("ProxyOverride", &state.override_rules)
+        .map_err(|e| format!("set ProxyOverride: {e}"))?;
+    key.set_value("ProxyEnable", &state.enabled)
+        .map_err(|e| format!("set ProxyEnable: {e}"))?;
+    Ok(())
+}
+
 pub fn set_system_proxy(port: u16) -> Result<(), String> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let (key, _) = hkcu
         .create_subkey(INTERNET_SETTINGS_PATH)
         .map_err(|e| format!("open HKCU Internet Settings: {e}"))?;
 
-    let server = format!("127.0.0.1:{port}");
-    let override_str = DEFAULT_PROXY_OVERRIDE.to_string();
+    let server = endpoint(port);
+    let current = read_registry(&key);
 
-    // The order matters on some Windows versions: write `ProxyServer` and
-    // `ProxyOverride` BEFORE flipping `ProxyEnable` to 1, otherwise WinINET
-    // can briefly read a half-configured state.
-    key.set_value("ProxyServer", &server)
-        .map_err(|e| format!("set ProxyServer: {e}"))?;
-    key.set_value("ProxyOverride", &override_str)
-        .map_err(|e| format!("set ProxyOverride: {e}"))?;
-    let enable: u32 = 1;
-    key.set_value("ProxyEnable", &enable)
-        .map_err(|e| format!("set ProxyEnable: {e}"))?;
+    // If the live value is already ours, a previous session never cleaned up
+    // and `current` is our write, not the user's configuration. Keep what the
+    // existing snapshot recorded instead of overwriting it with our own value.
+    let live_is_ours = current.enabled == 1 && current.server.trim() == server;
+    let previous = keep_previous_if_ours(
+        super::load_snapshot().and_then(|s| s.windows),
+        current.clone(),
+        live_is_ours,
+    );
+
+    let snapshot = ProxySnapshot {
+        version: SNAPSHOT_VERSION,
+        captured_at: chrono::Utc::now().to_rfc3339(),
+        ours: server.clone(),
+        windows: Some(previous.clone()),
+        ..Default::default()
+    };
+    // Record before writing: a crash between these two lines then still leaves
+    // enough information to restore on the next boot.
+    if let Err(e) = super::save_snapshot(&snapshot) {
+        eprintln!(
+            "[proxy] WARNING: could not persist the proxy snapshot: {e}; \
+             enabling without a rollback point"
+        );
+    }
+
+    let ours = WindowsProxy {
+        enabled: 1,
+        server,
+        override_rules: DEFAULT_PROXY_OVERRIDE.to_string(),
+    };
+    if let Err(e) = write_registry(&key, &ours) {
+        // Partial write: put the previous state back rather than leaving a
+        // half-configured registry behind.
+        if let Err(rb) = write_registry(&key, &previous) {
+            eprintln!("[proxy] rollback of HKCU proxy failed too: {rb}");
+        } else {
+            super::clear_snapshot();
+        }
+        return Err(e);
+    }
 
     notify_wininet()
 }
@@ -59,10 +118,37 @@ pub fn disable_system_proxy() -> Result<(), String> {
     let (key, _) = hkcu
         .create_subkey(INTERNET_SETTINGS_PATH)
         .map_err(|e| format!("open HKCU Internet Settings: {e}"))?;
+
+    let current = read_registry(&key);
+    let snapshot = super::load_snapshot();
+    let is_ours = snapshot
+        .as_ref()
+        .is_some_and(|s| s.version == SNAPSHOT_VERSION)
+        && current.enabled == 1
+        && snapshot
+            .as_ref()
+            .is_some_and(|s| current.server.trim() == s.ours);
+
+    if is_ours {
+        if let Some(previous) = snapshot.as_ref().and_then(|s| s.windows.clone()) {
+            // We are still the active proxy: put the user's own configuration
+            // back, including the bypass list.
+            write_registry(&key, &previous)?;
+            super::clear_snapshot();
+            return notify_wininet();
+        }
+    } else if snapshot.is_some() {
+        // The user (or another client) changed the proxy while we ran. Turning
+        // their setting back into whatever was here before *our* session would
+        // be a second unauthorised edit — leave the registry alone and just
+        // discard the stale record.
+        super::clear_snapshot();
+    }
+
+    // No snapshot, or nothing of ours left to restore: only flip the switch.
+    // `ProxyServer` is left in place so a re-enable can reuse it and so other
+    // software writing the same key is not disturbed.
     let zero: u32 = 0;
-    // Set ProxyEnable=0 but LEAVE ProxyServer in place — that way a
-    // re-enable can reuse the same value, and we don't disturb other
-    // software that may also write that key.
     key.set_value("ProxyEnable", &zero)
         .map_err(|e| format!("clear ProxyEnable: {e}"))?;
 

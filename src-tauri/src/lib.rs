@@ -124,6 +124,15 @@ pub fn run() {
                 eprintln!("[startup] controller auth init failed: {e}");
             }
 
+            // The system-proxy snapshot must be reachable before
+            // `reconcile_at_boot` runs: that is the code path which restores a
+            // corporate proxy after an unclean exit. A missing data dir only
+            // downgrades restore to "turn the proxy off", so it is non-fatal.
+            match app.path().app_local_data_dir() {
+                Ok(dir) => crate::proxy::init_snapshot_store(&dir),
+                Err(e) => eprintln!("[startup] proxy snapshot dir unavailable: {e}"),
+            }
+
             // macOS 26 Liquid Glass. Must run before the first paint, and on
             // the main thread (which `setup` is), because the library inserts
             // an NSGlassEffectView into the window's view hierarchy.

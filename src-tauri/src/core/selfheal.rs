@@ -127,6 +127,13 @@ pub fn reconcile_at_boot<R: Runtime>(app: &AppHandle<R>) -> BootReport {
         report.released_proxy = true;
         report.notes.push(note);
     }
+    // A snapshot whose value is no longer ours (the user set their own proxy
+    // or turned it off) must not be consulted later, or the next toggle would
+    // restore a configuration from a previous session instead of the current
+    // one. `release_stale_system_proxy` already cleared it when it restored.
+    if let Some(note) = proxy::prune_stale_snapshot() {
+        report.notes.push(note);
+    }
     if let Some(note) = reclaim_orphan_kernel() {
         report.reclaimed_kernel = true;
         report.notes.push(note);

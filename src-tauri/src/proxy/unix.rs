@@ -42,6 +42,13 @@
 
 use super::ProxyStatus;
 
+#[cfg(target_os = "linux")]
+use super::LinuxProxy;
+#[cfg(target_os = "macos")]
+use super::ServiceProxy;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::{ProxySnapshot, SNAPSHOT_VERSION};
+
 const HOST: &str = "127.0.0.1";
 
 /// Budget for any single `networksetup` invocation.
@@ -82,6 +89,120 @@ fn gset(schema: &str, key: &str, value: &str) -> Result<(), String> {
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         return Err(format!("gsettings set {schema} {key} {value} -> {stderr}"));
+    }
+    Ok(())
+}
+
+/// `gsettings get` as raw text, or `None` when the schema/key is absent.
+///
+/// A desktop without the GNOME proxy schema (KDE, XFCE, a headless session)
+/// must surface "not supported" to the user, not a silent success.
+#[cfg(target_os = "linux")]
+fn gget(schema: &str, key: &str) -> Option<String> {
+    let out = std::process::Command::new("gsettings")
+        .arg("get")
+        .arg(schema)
+        .arg(key)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// `gsettings get` for a string value, with the `'quotes'` removed.
+#[cfg(target_os = "linux")]
+fn gget_str(schema: &str, key: &str) -> String {
+    gget(schema, key)
+        .map(|v| v.trim_matches('\'').to_string())
+        .unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+fn gget_u16(schema: &str, key: &str) -> u16 {
+    gget(schema, key).and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+/// Everything we are about to overwrite on GNOME.
+#[cfg(target_os = "linux")]
+fn capture_linux() -> LinuxProxy {
+    LinuxProxy {
+        mode: gget_str("org.gnome.system.proxy", "mode"),
+        http_host: gget_str("org.gnome.system.proxy.http", "host"),
+        http_port: gget_u16("org.gnome.system.proxy.http", "port"),
+        https_host: gget_str("org.gnome.system.proxy.https", "host"),
+        https_port: gget_u16("org.gnome.system.proxy.https", "port"),
+        socks_host: gget_str("org.gnome.system.proxy.socks", "host"),
+        socks_port: gget_u16("org.gnome.system.proxy.socks", "port"),
+        // Kept verbatim: gsettings accepts the same `['a', 'b']` text back.
+        ignore_hosts: gget("org.gnome.system.proxy", "ignore-hosts").unwrap_or_default(),
+    }
+}
+
+/// True when the live GNOME state is still the manual proxy we wrote.
+#[cfg(target_os = "linux")]
+fn linux_is_ours(state: &LinuxProxy, ours: &str) -> bool {
+    state.mode == "manual"
+        && [
+            (state.http_host.as_str(), state.http_port),
+            (state.https_host.as_str(), state.https_port),
+            (state.socks_host.as_str(), state.socks_port),
+        ]
+        .into_iter()
+        .any(|(host, port)| format!("{host}:{port}") == ours)
+}
+
+/// Write one family, skipping slots that were empty before.
+#[cfg(target_os = "linux")]
+fn apply_linux_family(family: &str, host: &str, port: u16) -> Result<(), String> {
+    if host.is_empty() || port == 0 {
+        return Ok(());
+    }
+    let schema = format!("org.gnome.system.proxy.{family}");
+    gset(&schema, "host", host)?;
+    gset(&schema, "port", &port.to_string())
+}
+
+/// Put the captured GNOME state back. Returns one message per failed step;
+/// an empty vector means a complete restore.
+#[cfg(target_os = "linux")]
+fn restore_linux(previous: &LinuxProxy) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (family, host, port) in [
+        ("http", previous.http_host.as_str(), previous.http_port),
+        ("https", previous.https_host.as_str(), previous.https_port),
+        ("socks", previous.socks_host.as_str(), previous.socks_port),
+    ] {
+        if let Err(e) = apply_linux_family(family, host, port) {
+            errors.push(e);
+        }
+    }
+    if !previous.ignore_hosts.is_empty() {
+        if let Err(e) = gset(
+            "org.gnome.system.proxy",
+            "ignore-hosts",
+            &previous.ignore_hosts,
+        ) {
+            errors.push(e);
+        }
+    }
+    // Mode last: configd/GNOME validates the endpoints while flipping it.
+    let mode = if previous.mode.is_empty() {
+        "none"
+    } else {
+        previous.mode.as_str()
+    };
+    if let Err(e) = gset("org.gnome.system.proxy", "mode", mode) {
+        errors.push(e);
+    }
+    errors
+}
+
+#[cfg(target_os = "linux")]
+fn write_linux(port: u16) -> Result<(), String> {
+    gset("org.gnome.system.proxy", "mode", "manual")?;
+    for family in ["http", "https", "socks"] {
+        set_family(family, port)?;
     }
     Ok(())
 }
@@ -154,6 +275,26 @@ impl ProxyFamily {
             Self::Socks => "getsocksfirewallproxy",
         }
     }
+
+    /// Stable identifier used in `proxy-snapshot.json`.
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Web => "web",
+            Self::SecureWeb => "secure",
+            Self::Socks => "socks",
+        }
+    }
+
+    /// Inverse of [`Self::as_str`]. An unknown key is skipped rather than
+    /// guessed — restoring the wrong slot is worse than restoring none.
+    fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "web" => Some(Self::Web),
+            "secure" => Some(Self::SecureWeb),
+            "socks" => Some(Self::Socks),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -176,10 +317,33 @@ struct NetworkService {
     disabled: bool,
 }
 
+/// Absolute path for a macOS system tool.
+///
+/// `Command::new("networksetup")` resolves through `PATH`, and a GUI-launched
+/// app, a `cargo test` process, or a user with a trimmed `PATH` may not have
+/// `/usr/sbin` in it at all. The failure mode is silent and confusing: every
+/// service looks "absent", so `target_services` reports "machine offline"
+/// while the network is fine. Prefer the known location, fall back to `PATH`
+/// only when the binary is genuinely elsewhere.
+#[cfg(target_os = "macos")]
+fn tool(name: &'static str) -> &'static str {
+    let absolute = match name {
+        "networksetup" => ["/usr/sbin/networksetup", "/usr/bin/networksetup"].as_slice(),
+        "route" => ["/sbin/route", "/usr/sbin/route"].as_slice(),
+        "ifconfig" => ["/sbin/ifconfig", "/usr/sbin/ifconfig"].as_slice(),
+        _ => &[],
+    };
+    absolute
+        .iter()
+        .find(|p| std::path::Path::new(p).exists())
+        .copied()
+        .unwrap_or(name)
+}
+
 /// Run `networksetup` with the given arguments under a hard timeout.
 #[cfg(target_os = "macos")]
 fn ns(args: &[&str]) -> Result<String, String> {
-    let out = crate::core::proc::run_with_timeout("networksetup", args, NETSETUP_TIMEOUT)
+    let out = crate::core::proc::run_with_timeout(tool("networksetup"), args, NETSETUP_TIMEOUT)
         .map_err(|e| format!("networksetup could not be executed: {e}"))?;
     if out.timed_out {
         return Err(format!(
@@ -241,11 +405,11 @@ fn list_services() -> Result<Vec<NetworkService>, String> {
             });
             continue;
         }
-        // `Device: en0` — attaches to the service opened above.
-        if let Some(dev) = line.strip_prefix("Device:") {
+        // `(Hardware Port: Wi-Fi, Device: en1)` — the real macOS form — or a
+        // bare `Device: en0` on older releases. Attaches to the service above.
+        if let Some(dev) = device_from_line(line) {
             if let Some(last) = services.last_mut() {
-                let dev = dev.trim();
-                last.device = (!dev.is_empty()).then(|| dev.to_string());
+                last.device = Some(dev.to_string());
             }
         }
     }
@@ -254,6 +418,32 @@ fn list_services() -> Result<Vec<NetworkService>, String> {
         return Err("networksetup reported no network services".into());
     }
     Ok(services)
+}
+
+/// Interface name in an `-listnetworkserviceorder` continuation line.
+///
+/// macOS prints the device **inside** the hardware-port parentheses:
+///
+/// ```text
+/// (1) Wi-Fi
+/// (Hardware Port: Wi-Fi, Device: en1)
+/// ```
+///
+/// The previous parser only accepted a standalone `Device: en1` line, so on
+/// every current macOS release every service had `device: None` — which made
+/// `target_services` conclude "machine offline" and the whole macOS proxy
+/// toggle fail.
+#[cfg(target_os = "macos")]
+fn device_from_line(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    let trimmed = trimmed.strip_prefix('(').unwrap_or(trimmed);
+    let trimmed = trimmed.strip_suffix(')').unwrap_or(trimmed);
+    let idx = trimmed.find("Device:")?;
+    let dev = trimmed[idx + "Device:".len()..]
+        .trim()
+        .trim_matches(',')
+        .trim();
+    (!dev.is_empty()).then_some(dev)
 }
 
 /// Strip a leading `(N) ` ordinal, returning the remainder.
@@ -277,9 +467,12 @@ fn strip_index(line: &str) -> Option<&str> {
 /// DNS and cannot block on a stalled resolver.
 #[cfg(target_os = "macos")]
 fn default_route_interface() -> Option<String> {
-    let out =
-        crate::core::proc::run_with_timeout("route", &["-n", "get", "default"], NETSETUP_TIMEOUT)
-            .ok()?;
+    let out = crate::core::proc::run_with_timeout(
+        tool("route"),
+        &["-n", "get", "default"],
+        NETSETUP_TIMEOUT,
+    )
+    .ok()?;
     if !out.success {
         return None;
     }
@@ -352,7 +545,7 @@ fn target_services() -> Result<Vec<NetworkService>, String> {
 /// parse its output — presence is the only question.
 #[cfg(target_os = "macos")]
 fn interface_exists(dev: &str) -> bool {
-    crate::core::proc::run_with_timeout("ifconfig", &[dev], std::time::Duration::from_secs(3))
+    crate::core::proc::run_with_timeout(tool("ifconfig"), &[dev], std::time::Duration::from_secs(3))
         .map(|o| o.success)
         .unwrap_or(false)
 }
@@ -435,9 +628,67 @@ impl Snapshot {
         Snapshot { entries }
     }
 
+    /// Test-only lookup; the restore path iterates the flattened snapshot
+    /// instead, so it can survive a service that no longer exists.
+    #[cfg(test)]
     fn get(&self, service: &str, family: ProxyFamily) -> Option<&FamilyState> {
         self.entries.get(&(service.to_string(), family))
     }
+
+    /// Flatten into the persisted shape. Sorted so the JSON file is stable
+    /// across runs (HashMap iteration order is not).
+    fn to_service_proxies(&self) -> Vec<ServiceProxy> {
+        let mut out: Vec<ServiceProxy> = self
+            .entries
+            .iter()
+            .map(|((service, family), state)| ServiceProxy {
+                service: service.clone(),
+                family: family.as_str().to_string(),
+                enabled: state.enabled,
+                server: state.server.clone(),
+                port: state.port,
+            })
+            .collect();
+        out.sort_by(|a, b| (&a.service, &a.family).cmp(&(&b.service, &b.family)));
+        out
+    }
+}
+
+/// One slot's live value vs. what we wrote (`127.0.0.1:<port>`).
+///
+/// Only the tests call it directly; `merge_services` inlines the same check
+/// per slot so a merge can compare against the caller's `ours`.
+#[cfg(all(test, target_os = "macos"))]
+fn family_is_ours(state: &FamilyState, ours: &str) -> bool {
+    state.enabled && format!("{}:{}", state.server, state.port) == ours
+}
+
+/// Per-slot merge of a previous snapshot with the live state.
+///
+/// If the live value in that slot is still ours, the previous snapshot holds
+/// the user's configuration — keep it. Otherwise the user (or another client)
+/// changed this slot while we ran, so the live value is the truth.
+#[cfg(target_os = "macos")]
+fn merge_services(
+    previous: &[ServiceProxy],
+    current: Vec<ServiceProxy>,
+    ours: &str,
+) -> Vec<ServiceProxy> {
+    current
+        .into_iter()
+        .map(|cur| {
+            let live_is_ours = cur.enabled && format!("{}:{}", cur.server, cur.port) == ours;
+            if live_is_ours {
+                previous
+                    .iter()
+                    .find(|p| p.service == cur.service && p.family == cur.family)
+                    .cloned()
+                    .unwrap_or(cur)
+            } else {
+                cur
+            }
+        })
+        .collect()
 }
 
 /// Process-global snapshot of the proxy configuration FlexClash overwrote.
@@ -503,6 +754,14 @@ fn disable_family(
     if had_endpoint {
         let port_s = prior.port.to_string();
         ns(&[family.set_verb(), service, &prior.server, &port_s])?;
+    } else {
+        // The slot had no endpoint before us, but macOS keeps whatever is in
+        // it even while disabled. Leaving `127.0.0.1:7897` behind means the
+        // next tool (and our own `-get*proxy`) reads *our* endpoint as the
+        // user's configuration. Writing an empty server clears it; the only
+        // side effect is that configd flips `Enabled` to Yes, which the state
+        // write below immediately corrects.
+        ns(&[family.set_verb(), service, "", "0"])?;
     }
 
     if prior.enabled {
@@ -535,19 +794,67 @@ fn rollback(written: &[(String, ProxyFamily)]) {
 pub fn set_system_proxy(port: u16) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        gset("org.gnome.system.proxy", "mode", "manual")?;
-        for family in ["http", "https", "socks"] {
-            set_family(family, port)?;
+        let ours = super::endpoint(port);
+        let current = capture_linux();
+        // A previous run that never cleaned up leaves *our* endpoint live. In
+        // that case the existing snapshot — not the live value — holds what
+        // the user had before us.
+        let previous = super::keep_previous_if_ours(
+            super::load_snapshot().and_then(|s| s.linux),
+            current.clone(),
+            linux_is_ours(&current, &ours),
+        );
+        let snapshot = ProxySnapshot {
+            version: SNAPSHOT_VERSION,
+            captured_at: chrono::Utc::now().to_rfc3339(),
+            ours: ours.clone(),
+            linux: Some(previous.clone()),
+            ..Default::default()
+        };
+        // Record before writing: a crash between these lines still leaves
+        // enough to restore on the next boot.
+        if let Err(e) = super::save_snapshot(&snapshot) {
+            eprintln!(
+                "[proxy] WARNING: could not persist the proxy snapshot: {e}; \
+                 enabling without a rollback point"
+            );
+        }
+        if let Err(e) = write_linux(port) {
+            let errors = restore_linux(&previous);
+            if errors.is_empty() {
+                super::clear_snapshot();
+                return Err(e);
+            }
+            return Err(format!("{e}; rollback: {}", errors.join("; ")));
         }
         Ok(())
     }
     #[cfg(target_os = "macos")]
     {
         let services = target_services()?;
-        // Snapshot *before* the first write; on failure the slot stays
-        // `None` so a later disable does not try to restore a state we
-        // never captured.
-        let snapshot = Snapshot::capture(&services);
+        // Capture *before* the first write, then merge with any previous
+        // snapshot: a slot whose live value is still ours must keep the older
+        // record, otherwise the next restore would put our own endpoint back.
+        let memory = Snapshot::capture(&services);
+        let ours = super::endpoint(port);
+        let previous = super::load_snapshot()
+            .map(|s| s.services)
+            .unwrap_or_default();
+        let merged = merge_services(&previous, memory.to_service_proxies(), &ours);
+
+        let snapshot = ProxySnapshot {
+            version: SNAPSHOT_VERSION,
+            captured_at: chrono::Utc::now().to_rfc3339(),
+            ours,
+            services: merged,
+            ..Default::default()
+        };
+        if let Err(e) = super::save_snapshot(&snapshot) {
+            eprintln!(
+                "[proxy] WARNING: could not persist the proxy snapshot: {e}; \
+                 enabling without a rollback point"
+            );
+        }
 
         let mut written: Vec<(String, ProxyFamily)> = Vec::new();
         for svc in &services {
@@ -556,6 +863,7 @@ pub fn set_system_proxy(port: u16) -> Result<(), String> {
                     // Roll back the families this same call already flipped,
                     // so a half-applied proxy never survives a failure.
                     rollback(&written);
+                    super::clear_snapshot();
                     return Err(format!("failed to set {} proxy: {e}", svc.name));
                 }
                 written.push((svc.name.clone(), family));
@@ -564,7 +872,7 @@ pub fn set_system_proxy(port: u16) -> Result<(), String> {
 
         *snapshot_slot()
             .lock()
-            .map_err(|_| "proxy snapshot mutex poisoned".to_string())? = Some(snapshot);
+            .map_err(|_| "proxy snapshot mutex poisoned".to_string())? = Some(memory);
         eprintln!(
             "[proxy] enabled macOS system proxy on {} service(s) -> {HOST}:{port}",
             services.len()
@@ -581,37 +889,96 @@ pub fn set_system_proxy(port: u16) -> Result<(), String> {
 pub fn disable_system_proxy() -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        gset("org.gnome.system.proxy", "mode", "none")
+        let Some(snapshot) = super::load_snapshot() else {
+            // No record of a previous configuration: the best we can do is
+            // stop pointing traffic at ourselves.
+            return gset("org.gnome.system.proxy", "mode", "none");
+        };
+        let Some(previous) = snapshot.linux.clone() else {
+            super::clear_snapshot();
+            return gset("org.gnome.system.proxy", "mode", "none");
+        };
+        let current = capture_linux();
+        if !linux_is_ours(&current, &snapshot.ours) {
+            // The user (or another client) reconfigured the proxy while we
+            // ran. Restoring the *old* config would be a second unauthorised
+            // edit, so leave the live value alone and drop our record.
+            super::clear_snapshot();
+            return Ok(());
+        }
+        let errors = restore_linux(&previous);
+        if errors.is_empty() {
+            super::clear_snapshot();
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
     }
     #[cfg(target_os = "macos")]
     {
-        let prior = snapshot_slot()
+        let memory = snapshot_slot()
             .lock()
             .map_err(|_| "proxy snapshot mutex poisoned".to_string())?
             .take();
+        let persisted = super::load_snapshot();
+        // The in-process capture is newer than the file when a toggle happened
+        // during this session; otherwise the file is all we have (unclean
+        // exit, power loss, `kill -9`).
+        let entries: Vec<ServiceProxy> = match (&memory, &persisted) {
+            (Some(mem), _) => mem.to_service_proxies(),
+            (None, Some(snap)) => snap.services.clone(),
+            (None, None) => Vec::new(),
+        };
 
-        // Without a snapshot we can still turn everything off — that is
-        // strictly better than leaving the machine pointed at a dead
-        // loopback port. We just cannot restore a previous endpoint.
-        let services = target_services()?;
+        if entries.is_empty() {
+            // Without a snapshot we can still turn everything off — strictly
+            // better than leaving the machine pointed at a dead loopback port.
+            // We just cannot restore a previous endpoint.
+            let services = target_services()?;
+            let mut last_err: Option<String> = None;
+            for svc in &services {
+                for family in ALL_FAMILIES {
+                    if let Err(e) = disable_family(&svc.name, family, None) {
+                        eprintln!("[proxy] failed to disable {} proxy: {e}", svc.name);
+                        last_err = Some(e);
+                    }
+                }
+            }
+            eprintln!("[proxy] disabled macOS system proxy (no snapshot to restore)");
+            return last_err.map_or(Ok(()), Err);
+        }
+
+        let mut restored = 0usize;
         let mut last_err: Option<String> = None;
-        for svc in &services {
-            for family in ALL_FAMILIES {
-                let restore = prior
-                    .as_ref()
-                    .and_then(|s| s.get(&svc.name, family))
-                    .cloned();
-                if let Err(e) = disable_family(&svc.name, family, restore.as_ref()) {
-                    eprintln!("[proxy] failed to disable {} proxy: {e}", svc.name);
+        for entry in &entries {
+            let Some(family) = ProxyFamily::from_key(&entry.family) else {
+                continue;
+            };
+            let prior = FamilyState {
+                enabled: entry.enabled,
+                server: entry.server.clone(),
+                port: entry.port,
+            };
+            match disable_family(&entry.service, family, Some(&prior)) {
+                Ok(()) => restored += 1,
+                Err(e) => {
+                    // A service that was renamed or removed cannot be restored.
+                    // Skipping it must not block the remaining slots.
+                    eprintln!(
+                        "[proxy] could not restore {} {}: {e}",
+                        entry.service, entry.family
+                    );
                     last_err = Some(e);
                 }
             }
         }
-        eprintln!("[proxy] disabled macOS system proxy");
-        match last_err {
-            Some(e) => Err(e),
-            None => Ok(()),
+
+        if restored > 0 {
+            super::clear_snapshot();
+            eprintln!("[proxy] restored {restored} macOS proxy slot(s) from the snapshot");
+            return Ok(());
         }
+        Err(last_err.unwrap_or_else(|| "no proxy slot could be restored".into()))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -710,6 +1077,92 @@ mod tests {
     /// The exact block macOS 14 prints for a disabled service.
     #[cfg(target_os = "macos")]
     #[test]
+    fn keeps_only_our_own_endpoint() {
+        let state = FamilyState {
+            enabled: true,
+            server: "127.0.0.1".into(),
+            port: 7897,
+        };
+        assert!(family_is_ours(&state, &crate::proxy::endpoint(7897)));
+        assert!(!family_is_ours(&state, &crate::proxy::endpoint(7890)));
+        assert!(!family_is_ours(
+            &FamilyState {
+                enabled: false,
+                ..state.clone()
+            },
+            &crate::proxy::endpoint(7897)
+        ));
+        assert!(!family_is_ours(
+            &FamilyState {
+                server: "10.0.0.5".into(),
+                port: 3128,
+                ..state
+            },
+            &crate::proxy::endpoint(7897)
+        ));
+    }
+
+    /// End-to-end check of the *real* SystemConfiguration round trip.
+    ///
+    /// `#[ignore]` on purpose: it writes the live macOS proxy for about a
+    /// second, so `cargo test` must never do that by accident. Run it by hand:
+    ///
+    /// ```text
+    /// cargo test --lib live_toggle -- --ignored --nocapture
+    /// ```
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "touches the live macOS system proxy; run manually"]
+    fn live_toggle_round_trip_restores_the_previous_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "flexclash-proxy-live-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::proxy::init_snapshot_store(&dir);
+
+        let services = target_services().expect("enumerate services");
+        let primary = services.first().expect("at least one service").name.clone();
+        let before = get_family(&primary, ProxyFamily::Web).expect("read before");
+
+        // If anything below panics, the machine must not be left pointing at
+        // our dead endpoint.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            set_system_proxy(7897).expect("enable");
+
+            let during = get_family(&primary, ProxyFamily::Web).expect("read during");
+            assert!(during.enabled, "web proxy must be on after enable");
+            assert_eq!(during.port, 7897);
+            assert_eq!(during.server, "127.0.0.1");
+            assert!(
+                crate::proxy::snapshot_path().unwrap().exists(),
+                "the snapshot must be on disk before the first write settles"
+            );
+
+            disable_system_proxy().expect("restore");
+
+            let after = get_family(&primary, ProxyFamily::Web).expect("read after");
+            assert_eq!(after, before, "restore must reproduce the captured state");
+            assert!(
+                crate::proxy::snapshot_path().is_none_or(|p| !p.exists()),
+                "a successful restore must drop the snapshot"
+            );
+        }));
+
+        // Belt and braces: never leave the live proxy on a dead loopback.
+        let _ = disable_system_proxy();
+        std::fs::remove_dir_all(&dir).ok();
+        if let Err(e) = &outcome {
+            if let Some(s) = e.downcast_ref::<String>() {
+                eprintln!("live round trip panicked: {s}");
+            } else if let Some(s) = e.downcast_ref::<&str>() {
+                eprintln!("live round trip panicked: {s}");
+            }
+        }
+        outcome.expect("live round trip");
+    }
+
+    #[test]
     fn parses_disabled_block() {
         let raw = "Enabled: No\nServer: 127.0.0.1\nPort: 7890\nAuthenticated Proxy Enabled: 0\n";
         assert_eq!(
@@ -744,6 +1197,85 @@ mod tests {
         assert_eq!(parse_family_state("Port: not-a-number").port, 0);
     }
 
+    /// The exact `-listnetworkserviceorder` block macOS 14/15 prints: the
+    /// device lives inside the parentheses, and missing it empties the target
+    /// list (the "is the machine online?" false negative).
+    /// The failure this whole snapshot exists for: the process died with the
+    /// proxy on, so the next boot has only `proxy-snapshot.json` to work
+    /// from. Exercises the real `selfheal::release_stale_system_proxy` entry
+    /// point, with the in-process capture thrown away to simulate a restart.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "touches the live macOS system proxy; run manually"]
+    fn live_crash_recovery_restores_from_the_disk_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "flexclash-proxy-crash-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::proxy::init_snapshot_store(&dir);
+
+        let services = target_services().expect("enumerate services");
+        let primary = services.first().expect("at least one service").name.clone();
+        let before = get_family(&primary, ProxyFamily::Web).expect("read before");
+
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            set_system_proxy(7897).expect("enable");
+            // Simulate the process going away: nothing but the file survives.
+            *super::snapshot_slot().lock().unwrap() = None;
+            assert!(
+                crate::proxy::snapshot_path().unwrap().exists(),
+                "the snapshot must already be on disk"
+            );
+
+            let note = crate::core::selfheal::release_stale_system_proxy()
+                .expect("boot reconciliation must treat a dead loopback as residue");
+            assert!(note.contains("stale"), "unexpected note: {note}");
+
+            let after = get_family(&primary, ProxyFamily::Web).expect("read after");
+            assert_eq!(after, before, "restore must reproduce the captured state");
+            assert!(
+                !crate::proxy::snapshot_path().unwrap().exists(),
+                "a successful restore must drop the snapshot"
+            );
+        }));
+
+        let _ = disable_system_proxy();
+        std::fs::remove_dir_all(&dir).ok();
+        if let Err(e) = &outcome {
+            if let Some(s) = e.downcast_ref::<String>() {
+                eprintln!("crash recovery panicked: {s}");
+            } else if let Some(s) = e.downcast_ref::<&str>() {
+                eprintln!("crash recovery panicked: {s}");
+            }
+        }
+        outcome.expect("crash recovery");
+    }
+
+    #[test]
+    fn parses_device_from_the_hardware_port_line() {
+        assert_eq!(
+            device_from_line("(Hardware Port: Wi-Fi, Device: en1)"),
+            Some("en1")
+        );
+        assert_eq!(
+            device_from_line("(Hardware Port: Ethernet, Device: en0)"),
+            Some("en0")
+        );
+        // Older releases print a standalone line.
+        assert_eq!(device_from_line("Device: en3"), Some("en3"));
+        // A service with no device, and the legend line.
+        assert_eq!(
+            device_from_line("(Hardware Port: Thunderbolt Bridge)"),
+            None
+        );
+        assert_eq!(
+            device_from_line("An asterisk (*) denotes that a network service is disabled."),
+            None
+        );
+        assert_eq!(device_from_line("(Hardware Port: Wi-Fi, Device: )"), None);
+    }
+
     /// `(N) Name` headers vs. `Hardware Port: …` / `Device: …` lines —
     /// only the former may open a service.
     #[cfg(target_os = "macos")]
@@ -755,6 +1287,66 @@ mod tests {
         assert_eq!(strip_index("Device: en0"), None);
         assert_eq!(strip_index("() Ethernet"), None);
         assert_eq!(strip_index("(a) Ethernet"), None);
+    }
+
+    /// A slot still holding our endpoint must keep the *previous* record, not
+    /// capture our own write as the user's configuration.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn merge_keeps_the_previous_value_while_the_slot_is_ours() {
+        let ours = crate::proxy::endpoint(7897);
+        let live = vec![ServiceProxy {
+            service: "Wi-Fi".into(),
+            family: "web".into(),
+            enabled: true,
+            server: "127.0.0.1".into(),
+            port: 7897,
+        }];
+        let previous = vec![ServiceProxy {
+            service: "Wi-Fi".into(),
+            family: "web".into(),
+            enabled: true,
+            server: "10.0.0.5".into(),
+            port: 3128,
+        }];
+        assert_eq!(merge_services(&previous, live.clone(), &ours), previous);
+
+        // No previous record: the live value is all we know.
+        let merged = merge_services(&[], live.clone(), &ours);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].port, 7897);
+    }
+
+    /// A slot the user changed while we ran must not be overwritten by an
+    /// older snapshot.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn merge_prefers_a_live_value_that_is_no_longer_ours() {
+        let ours = crate::proxy::endpoint(7897);
+        let live = vec![ServiceProxy {
+            service: "Wi-Fi".into(),
+            family: "web".into(),
+            enabled: true,
+            server: "10.0.0.9".into(),
+            port: 8080,
+        }];
+        let previous = vec![ServiceProxy {
+            service: "Wi-Fi".into(),
+            family: "web".into(),
+            enabled: true,
+            server: "10.0.0.5".into(),
+            port: 3128,
+        }];
+        assert_eq!(merge_services(&previous, live.clone(), &ours), live);
+    }
+
+    #[test]
+    fn family_keys_round_trip() {
+        for family in ALL_FAMILIES {
+            assert_eq!(ProxyFamily::from_key(family.as_str()), Some(family));
+        }
+        assert_eq!(ProxyFamily::from_key("http"), None);
+        assert_eq!(ProxyFamily::from_key(""), None);
     }
 
     /// The verbs must stay paired with their family — a mismatch would
