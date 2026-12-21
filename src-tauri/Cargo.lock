@@ -1242,6 +1242,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tokio-tungstenite",
+ "url",
  "uuid",
  "webview2-com",
  "window-vibrancy 0.8.1",

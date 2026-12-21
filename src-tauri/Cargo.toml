@@ -120,6 +120,9 @@ tauri-specta = { version = "=2.0.0-rc.25", features = ["javascript", "typescript
 specta = { version = "=2.0.0-rc.25", features = ["derive", "serde_json", "chrono"] }
 specta-typescript = "0.0.12"
 tauri-plugin-updater = "2.0.0-rc.4"
+# `UpdaterBuilder::endpoints` takes `url::Url`; the type is not re-exported by
+# the plugin, so it has to be named directly.
+url = "2"
 
 [dev-dependencies]
 serial_test = "3"

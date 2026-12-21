@@ -200,6 +200,77 @@ pub struct LinuxProxy {
 /// `<app local data>/proxy-snapshot.json`, set once from `setup`.
 static SNAPSHOT_PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
+/// One-shot record of "the user had our proxy on when the process went away".
+///
+/// Distinct from [`ProxySnapshot`] on purpose. The snapshot answers "what was
+/// there before us"; this answers "should we turn it back on". An installer
+/// relaunch has to disable the proxy (a dead loopback during the swap would
+/// strand every app that respects it), so the snapshot is consumed by that
+/// disable. Without this marker the user comes back to a client that forgot
+/// its own proxy setting.
+const RESUME_FILE: &str = "proxy-resume.json";
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeIntent {
+    /// Where the request came from, for the log line (`update`, `quit`, …).
+    pub reason: String,
+    /// Port to point the system proxy at once the kernel is up again.
+    pub port: u16,
+}
+
+fn resume_path() -> Option<std::path::PathBuf> {
+    snapshot_path().map(|p| p.with_file_name(RESUME_FILE))
+}
+
+/// Record that the system proxy should be re-enabled once the kernel is back.
+///
+/// Best effort: a failure only costs the user one click, so it is logged at
+/// the call site rather than turned into an error.
+pub fn mark_resume(reason: &str, port: u16) -> Result<(), String> {
+    let path = resume_path().ok_or_else(|| "proxy snapshot store not initialised".to_string())?;
+    mark_resume_at(&path, reason, port)
+}
+
+/// [`mark_resume`] with an explicit path, so tests do not have to rely on the
+/// process-global store (whose `OnceLock` only accepts one directory).
+fn mark_resume_at(path: &std::path::Path, reason: &str, port: u16) -> Result<(), String> {
+    let body = serde_json::to_vec_pretty(&ResumeIntent {
+        reason: reason.to_string(),
+        port,
+    })
+    .map_err(|e| format!("serialise proxy resume intent: {e}"))?;
+
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, &body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+}
+
+/// Consume the resume intent, if any.
+///
+/// Taking (deleting) it is the whole point: a relaunch must restore the proxy
+/// exactly once. A stale marker would otherwise re-enable the proxy on every
+/// later boot, including one where the user deliberately turned it off.
+pub fn take_resume() -> Option<ResumeIntent> {
+    take_resume_at(&resume_path()?)
+}
+
+/// [`take_resume`] with an explicit path (tests).
+fn take_resume_at(path: &std::path::Path) -> Option<ResumeIntent> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    // Remove even when the body is unparseable: a corrupt marker must not
+    // survive to the next boot.
+    let _ = std::fs::remove_file(path);
+    serde_json::from_str(&raw).ok()
+}
+
+/// Forget a pending intent (used when the user turns the proxy off first).
+pub fn clear_resume() {
+    if let Some(path) = resume_path() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Register the snapshot location. Call once from `setup`, before
 /// `selfheal::reconcile_at_boot` (which reads it to restore an unclean exit).
 pub fn init_snapshot_store(app_local_data_dir: &std::path::Path) {
@@ -301,6 +372,50 @@ pub fn keep_previous_if_ours<T: Clone>(previous: Option<T>, current: T, live_is_
     match (previous, live_is_ours) {
         (Some(prev), true) => prev,
         _ => current,
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+
+    fn path() -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "flexclash-resume-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(RESUME_FILE);
+        (dir, file)
+    }
+
+    #[test]
+    fn resume_intent_is_consumed_exactly_once() {
+        let (dir, file) = path();
+        mark_resume_at(&file, "update", 7897).unwrap();
+
+        let intent = take_resume_at(&file).expect("marker must be readable");
+        assert_eq!(intent.reason, "update");
+        assert_eq!(intent.port, 7897);
+
+        // A second boot must not re-enable the proxy on its own.
+        assert!(
+            take_resume_at(&file).is_none(),
+            "the marker must be single-use"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_corrupt_marker_is_still_consumed() {
+        let (dir, file) = path();
+        std::fs::write(&file, b"{not json").unwrap();
+        assert!(take_resume_at(&file).is_none());
+        assert!(
+            !file.exists(),
+            "an unparseable marker must not survive to the next boot"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 

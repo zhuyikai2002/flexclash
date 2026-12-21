@@ -22,6 +22,144 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 
 pub const UPDATER_PROGRESS: &str = "updater://progress";
 
+/// Per-endpoint request timeout.
+///
+/// Without it a self-hosted mirror that blackholes the connection (NAS asleep,
+/// DNS resolving to an unreachable LAN address) hangs the whole check for the
+/// OS-level TCP timeout — the user sees a spinner and never reaches the GitHub
+/// fallback. Three seconds is long enough for a healthy LAN or CDN answer and
+/// short enough that the fallback is imperceptible.
+const UPDATE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Compile-time fallback when neither the environment nor `tauri.conf.json`
+/// names a source. Keeps a hand-built binary updatable.
+const GITHUB_ENDPOINT: &str =
+    "https://github.com/zhuyikai2002/flexclash/releases/latest/download/latest.json";
+
+/// Environment override for the self-hosted mirror.
+///
+/// Comma or semicolon separated, mirrors first. Deployments that ship the
+/// NAS-hosted build set this at package time; everyone else keeps the config
+/// value. Kept as an environment variable rather than a settings row because
+/// it must be known *before* the first check, including on a fresh profile.
+const MIRROR_ENV: &str = "FLEXCLASH_UPDATE_MIRROR";
+
+/// Ordered list of update feeds: mirror(s) first, GitHub last.
+///
+/// Read order is deliberate — an env-provided mirror beats the bundled config,
+/// which beats the compiled-in GitHub URL. Duplicates are dropped so the same
+/// feed is never queried twice.
+fn update_endpoints(app: &AppHandle) -> Vec<url::Url> {
+    let env = std::env::var(MIRROR_ENV).ok();
+    let configured: Vec<String> = app
+        .config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|v| v.get("endpoints"))
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    compose_endpoints(env.as_deref(), &configured)
+}
+
+/// Merge the three sources into one de-duplicated, ordered list.
+///
+/// Split out from [`update_endpoints`] so the ordering rules can be tested
+/// without an `AppHandle`: mirror(s) from the environment first, then the
+/// bundled config, then the compiled-in GitHub URL. Malformed entries are
+/// dropped rather than aborting the whole check — a typo in one mirror must
+/// not make the app un-updatable.
+fn compose_endpoints(env: Option<&str>, configured: &[String]) -> Vec<url::Url> {
+    let mut raw: Vec<String> = Vec::new();
+
+    if let Some(value) = env {
+        raw.extend(
+            value
+                .split([',', ';'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        );
+    }
+
+    raw.extend(
+        configured
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+    );
+    raw.push(GITHUB_ENDPOINT.to_string());
+
+    let mut seen = std::collections::HashSet::new();
+    raw.into_iter()
+        .filter(|s| seen.insert(s.clone()))
+        .filter_map(|s| match url::Url::parse(&s) {
+            Ok(url) => Some(url),
+            Err(e) => {
+                eprintln!("[updater] ignoring malformed endpoint {s}: {e}");
+                None
+            }
+        })
+        .collect()
+}
+
+/// Check every source in order and return the first real answer.
+///
+/// `tauri-plugin-updater` stops at the first endpoint that parses successfully,
+/// which means a mirror that is merely *behind* GitHub would mask a new release
+/// indefinitely. Querying one endpoint per call and falling through on
+/// `Ok(None)` gives the semantics we want: a "no update" from the mirror is not
+/// final until GitHub agrees.
+async fn check_any_endpoint(app: &AppHandle) -> Result<Option<Update>, String> {
+    let endpoints = update_endpoints(app);
+    let mut errors: Vec<String> = Vec::new();
+
+    for url in &endpoints {
+        let updater = match app
+            .updater_builder()
+            .endpoints(vec![url.clone()])
+            .map_err(|e| format!("{url}: {e}"))?
+            .timeout(UPDATE_REQUEST_TIMEOUT)
+            .build()
+        {
+            Ok(updater) => updater,
+            Err(e) => {
+                errors.push(format!("{url}: {e}"));
+                continue;
+            }
+        };
+
+        match updater.check().await {
+            Ok(Some(update)) => return Ok(Some(update)),
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!("[updater] {url} unavailable: {e}");
+                errors.push(format!("{url}: {e}"));
+            }
+        }
+    }
+
+    // Every source failed: report the aggregate, not the last one — the user
+    // needs to know GitHub was unreachable too, otherwise "check your mirror"
+    // is the wrong fix.
+    if errors.len() == endpoints.len() && !errors.is_empty() {
+        Err(format!(
+            "update check failed on every source: {}",
+            errors.join(" | ")
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
 /// How this build of FlexClash was installed. The in-app updater can only
 /// replace the binary when we own the file — i.e. when running from a
 /// self-contained AppImage. Installs owned by the system package manager
@@ -109,8 +247,7 @@ pub struct PendingUpdate(pub Mutex<Option<(Update, Vec<u8>)>>);
 #[tauri::command]
 #[specta::specta]
 pub async fn check_update(app: AppHandle) -> Result<Option<UpdateInfo>, String> {
-    let updater = app.updater().map_err(|e| e.to_string())?;
-    match updater.check().await {
+    match check_any_endpoint(&app).await {
         Ok(Some(u)) => Ok(Some(UpdateInfo {
             version: u.version,
             current_version: u.current_version,
@@ -132,11 +269,8 @@ pub async fn download_update(
     app: AppHandle,
     state: State<'_, PendingUpdate>,
 ) -> Result<UpdateInfo, String> {
-    let updater = app.updater().map_err(|e| e.to_string())?;
-    let update = updater
-        .check()
-        .await
-        .map_err(|e| e.to_string())?
+    let update = check_any_endpoint(&app)
+        .await?
         .ok_or_else(|| "no update available".to_string())?;
 
     let info = UpdateInfo {
@@ -200,8 +334,20 @@ pub async fn install_update(app: AppHandle, state: State<'_, PendingUpdate>) -> 
         .take()
         .ok_or_else(|| "no downloaded update to install".to_string())?;
 
-    // (1) Restore the system proxy before the sidecar dies (same ordering as
-    //     core::shutdown's real-exit path), so no ERR_PROXY_CONNECTION_FAILED.
+    // (1) Remember whether the user had our proxy on, then restore the
+    //     system proxy before the sidecar dies (same ordering as
+    //     core::shutdown's real-exit path), so no
+    //     ERR_PROXY_CONNECTION_FAILED during the swap.
+    //
+    //     `disable_system_proxy` also consumes the snapshot, so this marker is
+    //     the only record that survives into the next process — `sidecar::start`
+    //     reads it back and re-enables the proxy once the kernel is up.
+    if crate::core::shutdown::current_system_proxy_state().is_some_and(|status| status.enabled) {
+        let port = crate::config::profile::RESERVED_MIXED_PORT;
+        if let Err(e) = crate::proxy::mark_resume("update", port) {
+            eprintln!("[updater] could not record the proxy resume intent: {e}");
+        }
+    }
     let _ = crate::proxy::disable_system_proxy();
     // (2) Graceful sidecar stop, then the taskkill fallback.
     if let Some(handle) = app.try_state::<crate::core::sidecar::SidecarHandle>() {
@@ -248,5 +394,78 @@ async fn revive_sidecar(app: &AppHandle) {
         if let Err(e) = crate::core::sidecar::start(app, handle).await {
             eprintln!("[updater] sidecar revive after failed install failed: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+
+    fn as_strings(urls: &[url::Url]) -> Vec<String> {
+        urls.iter().map(|u| u.to_string()).collect()
+    }
+
+    #[test]
+    fn mirror_precedes_config_and_github_is_last() {
+        let urls = compose_endpoints(
+            Some("https://nas.lan/flexclash/latest.json"),
+            &["https://example.com/latest.json".to_string()],
+        );
+        let flat = as_strings(&urls);
+        assert_eq!(
+            flat,
+            vec![
+                "https://nas.lan/flexclash/latest.json",
+                "https://example.com/latest.json",
+                GITHUB_ENDPOINT,
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicates_and_blank_entries_are_dropped() {
+        let urls = compose_endpoints(
+            Some(" , https://nas.lan/a.json ; https://nas.lan/a.json "),
+            &["https://nas.lan/a.json".to_string(), "  ".to_string()],
+        );
+        assert_eq!(
+            as_strings(&urls),
+            vec!["https://nas.lan/a.json", GITHUB_ENDPOINT]
+        );
+    }
+
+    #[test]
+    fn malformed_mirror_does_not_disable_the_updater() {
+        let urls = compose_endpoints(Some("not a url"), &[]);
+        assert_eq!(as_strings(&urls), vec![GITHUB_ENDPOINT]);
+    }
+
+    #[test]
+    fn github_stays_reachable_when_it_is_also_configured() {
+        // `tauri.conf.json` ships with the GitHub URL; the compiled-in copy
+        // must not produce a second identical request.
+        let urls = compose_endpoints(None, &[GITHUB_ENDPOINT.to_string()]);
+        assert_eq!(as_strings(&urls), vec![GITHUB_ENDPOINT]);
+    }
+
+    /// Guards the key path `update_endpoints` reads at runtime. A typo here is
+    /// invisible to the compiler and would silently fall back to GitHub-only.
+    #[test]
+    fn bundled_config_declares_the_expected_endpoints_path() {
+        let raw = include_str!("../../tauri.conf.json");
+        let conf: serde_json::Value = serde_json::from_str(raw).expect("tauri.conf.json parses");
+        let endpoints = conf
+            .get("plugins")
+            .and_then(|p| p.get("updater"))
+            .and_then(|u| u.get("endpoints"))
+            .and_then(|e| e.as_array())
+            .expect("plugins.updater.endpoints must exist and be an array");
+        assert!(
+            endpoints
+                .iter()
+                .filter_map(|v| v.as_str())
+                .any(|u| u == GITHUB_ENDPOINT),
+            "the bundled config must at least reach GitHub: {endpoints:?}"
+        );
     }
 }

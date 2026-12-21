@@ -50,6 +50,9 @@ pub fn enable_system_proxy<R: Runtime>(
 #[tauri::command]
 #[specta::specta]
 pub fn disable_system_proxy<R: Runtime>(app: AppHandle<R>) -> CmdResult<ProxyToggleResult> {
+    // An explicit "off" cancels a pending post-update resume: the user's last
+    // word wins over the marker we wrote before the installer ran.
+    proxy::clear_resume();
     proxy::disable_system_proxy().map_err(AppError::Proxy)?;
     let _ = app.emit(
         SYSTEM_PROXY_CHANGED,

@@ -505,6 +505,36 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, handle: SidecarHandle) -> Res
     handle.push_log(boot_msg.clone());
     let _ = app.emit(crate::events::KERNEL_LOG, boot_msg);
 
+    // Finish an interrupted update: the installer had to disable the system
+    // proxy, and `install_update` left a one-shot marker saying the user had
+    // it on. Re-apply it now that the kernel is actually listening — enabling
+    // before this point would point the machine at a closed port during boot.
+    if let Some(intent) = crate::proxy::take_resume() {
+        match crate::proxy::set_system_proxy(intent.port) {
+            Ok(()) => {
+                let note = format!(
+                    "[sidecar] system proxy re-enabled on 127.0.0.1:{} (resumed after {})",
+                    intent.port, intent.reason
+                );
+                handle.push_log(note.clone());
+                let _ = app.emit(crate::events::KERNEL_LOG, note);
+                let _ = app.emit(
+                    crate::events::SYSTEM_PROXY_CHANGED,
+                    serde_json::json!({
+                        "enabled": true,
+                        "port": intent.port,
+                        "source": "resume",
+                    }),
+                );
+            }
+            Err(e) => {
+                let note = format!("[sidecar] proxy resume failed: {e}");
+                handle.push_log(note.clone());
+                let _ = app.emit(crate::events::KERNEL_LOG, note);
+            }
+        }
+    }
+
     // 3) Drain events: forward logs, watch termination.
     let app_for_task = app.clone();
     let handle_for_task = handle.clone();
