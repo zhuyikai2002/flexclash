@@ -64,6 +64,8 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tauri_specta::Event;
 use tokio::net::TcpStream;
 use tokio::time::MissedTickBehavior;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
@@ -164,7 +166,26 @@ where
 
     loop {
         let started = Instant::now();
-        match connect_async(url.as_str()).await {
+        // The controller requires the shared secret on the upgrade request.
+        // A `?token=` query would work too, but headers keep the value out of
+        // any URL that a future log line might print.
+        let mut request = match url.as_str().into_client_request() {
+            Ok(request) => request,
+            Err(e) => {
+                banner(&app, format!("[ingest] {label} bad url: {e}"));
+                tokio::time::sleep(backoff).await;
+                continue;
+            }
+        };
+        if let Some(bearer) = crate::core::controller_auth::bearer() {
+            match HeaderValue::from_str(&bearer) {
+                Ok(value) => {
+                    request.headers_mut().insert("authorization", value);
+                }
+                Err(e) => banner(&app, format!("[ingest] {label} bad auth header: {e}")),
+            }
+        }
+        match connect_async(request).await {
             Ok((ws, _response)) => {
                 banner(&app, format!("[ingest] {label} connected"));
                 session(app.clone(), ws).await;

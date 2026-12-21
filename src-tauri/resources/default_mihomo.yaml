@@ -23,12 +23,14 @@ ipv6: false
 external-controller: 127.0.0.1:9091
 external-controller-cors:
   allow-private-network: true
-  # `*` is safe here because the controller binds 127.0.0.1 only — no
-  # external origin can reach it.  We keep the explicit tauri + vite
-  # origins in addition so logs / debug tools show the real requester.
+  # Binding 127.0.0.1 does NOT keep the user's browser out: any page can
+  # issue a cross-origin request to loopback, and a wildcard origin lets it
+  # read /connections and PUT /configs. Only the app's own webview and the
+  # dev server are allowed. Windows loads the webview under
+  # `http://tauri.localhost`, macOS/Linux under `tauri://localhost`.
   allow-origins:
-    - "*"
     - "tauri://localhost"
+    - "http://tauri.localhost"
     - "http://localhost:5173"
   allow-methods:
     - "GET"
@@ -37,6 +39,8 @@ external-controller-cors:
     - "PATCH"
     - "DELETE"
     - "OPTIONS"
+# Injected at runtime by FlexClash (`core::controller_auth`); the literal here
+# is only a placeholder for a hand-started kernel.
 secret: ""
 
 # ----------------------------------------------------------------------------

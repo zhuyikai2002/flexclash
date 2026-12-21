@@ -310,6 +310,21 @@ fn truncate(s: &str, max: usize) -> String {
     format!("{head}…")
 }
 
+/// Controller auth as a `HeaderMap`, empty when the secret is not initialised
+/// (tests / early boot).
+fn controller_auth_headers() -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(bearer) = crate::core::controller_auth::bearer() {
+        match reqwest::header::HeaderValue::from_str(&bearer) {
+            Ok(value) => {
+                headers.insert(reqwest::header::AUTHORIZATION, value);
+            }
+            Err(e) => eprintln!("[speedtest] invalid controller auth header: {e}"),
+        }
+    }
+    headers
+}
+
 /// Probe one node through the kernel's controller endpoint.
 ///
 /// Never returns `Err`: every failure mode is folded into a `NodeProbe` so the
@@ -413,6 +428,9 @@ async fn run_pool(app: AppHandle, registry: std::sync::Arc<SpeedTestRegistry>, s
         // Keep the idle pool sized to the fan-out so keep-alive actually pays
         // off instead of being torn down between batches.
         .pool_max_idle_per_host(concurrency)
+        // One header for every probe: the controller now requires the shared
+        // secret, and a per-request insert would be easy to forget in a batch.
+        .default_headers(controller_auth_headers())
         .build()
     {
         Ok(c) => c,

@@ -1776,11 +1776,17 @@ fn probe_version(addr: SocketAddr) -> std::io::Result<()> {
     stream.set_write_timeout(Some(Duration::from_millis(500)))?;
     stream.set_read_timeout(Some(Duration::from_millis(500)))?;
 
+    // The controller is secret-protected now: without this header the health
+    // probe gets 401 and TUN would never be declared up.
+    let auth = crate::core::controller_auth::secret()
+        .map(|s| format!("Authorization: Bearer {s}\r\n"))
+        .unwrap_or_default();
     let request = format!(
         "GET /version HTTP/1.1\r\n\
          Host: {addr}\r\n\
          User-Agent: flexclash/health\r\n\
          Accept: */*\r\n\
+         {auth}\
          Connection: close\r\n\
          \r\n"
     );

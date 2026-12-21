@@ -289,7 +289,11 @@ async fn request(method: reqwest::Method, path: &str, timeout_ms: u64) -> Result
         .map_err(|e| AppError::Mihomo(format!("build http client: {e}")))?;
 
     let url = format!("{}{}", base_url(), path);
-    let resp = client.request(method, &url).send().await.map_err(|e| {
+    let mut req = client.request(method, &url);
+    if let Some(auth) = crate::core::controller_auth::bearer() {
+        req = req.header("Authorization", auth);
+    }
+    let resp = req.send().await.map_err(|e| {
         if e.is_connect() {
             AppError::Mihomo("mihomo not reachable — is the kernel running?".into())
         } else {

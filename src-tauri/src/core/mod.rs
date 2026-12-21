@@ -1,4 +1,5 @@
 pub mod connections;
+pub mod controller_auth;
 pub mod deadlink;
 pub mod elevate;
 pub mod geo_staging;

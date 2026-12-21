@@ -349,6 +349,19 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, handle: SidecarHandle) -> Res
         g.config_path = Some(config_path.clone());
     }
 
+    // `ensure_default_config` intentionally leaves subscription configs alone,
+    // which includes not fixing a `secret: ""` written by an older build. Do it
+    // here — after the file exists, before the kernel starts — so the running
+    // controller is never unauthenticated. Best effort: a read-only config
+    // directory should still boot, just without the hardening.
+    match crate::config::profile::ensure_controller_auth(&config_path) {
+        Ok(true) => {
+            handle.push_log("[config] injected controller secret + CORS allow-list".to_string())
+        }
+        Ok(false) => {}
+        Err(e) => eprintln!("[sidecar] controller auth injection failed: {e}"),
+    }
+
     // Neutralise a leftover `tun:` block BEFORE the OS spawn.
     //
     // Only the UAC-elevated TUN kernel may create the WinTun device. This

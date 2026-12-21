@@ -440,9 +440,11 @@ pub(crate) async fn reload_via_controller(file_path: &str) -> Result<(), String>
         .timeout(Duration::from_secs(8))
         .build()
         .map_err(|e| format!("build http client: {e}"))?;
-    let resp = client
-        .put(&url)
-        .header("Content-Type", "application/json")
+    let mut request = client.put(&url).header("Content-Type", "application/json");
+    if let Some(auth) = crate::core::controller_auth::bearer() {
+        request = request.header("Authorization", auth);
+    }
+    let resp = request
         .body(body)
         .send()
         .await

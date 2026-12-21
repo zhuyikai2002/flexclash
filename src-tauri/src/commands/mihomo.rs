@@ -75,6 +75,9 @@ async fn mihomo_request(
     let mut attempt = 0u32;
     let resp = loop {
         let mut req = client.request(method.clone(), &url);
+        if let Some(auth) = crate::core::controller_auth::bearer() {
+            req = req.header("Authorization", auth);
+        }
         if let Some(b) = body.as_ref() {
             req = req
                 .header("Content-Type", "application/json")

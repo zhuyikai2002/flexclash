@@ -116,6 +116,14 @@ pub fn run() {
             // here on — emitting before this runs would panic on a name lookup.
             builder.mount_events(app);
 
+            // Controller authentication comes before anything that can write a
+            // config or dial 127.0.0.1:9091. A failure here must not brick the
+            // app: the fallback is a session-only secret, which is still
+            // strictly better than today's empty `secret:`.
+            if let Err(e) = crate::core::controller_auth::init(app.handle()) {
+                eprintln!("[startup] controller auth init failed: {e}");
+            }
+
             // macOS 26 Liquid Glass. Must run before the first paint, and on
             // the main thread (which `setup` is), because the library inserts
             // an NSGlassEffectView into the window's view hierarchy.

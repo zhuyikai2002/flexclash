@@ -84,7 +84,20 @@ pub const RESERVED_MIXED_PORT: u16 = 7897;
 pub const RESERVED_ALLOW_LAN: bool = false;
 pub const RESERVED_MODE: &str = "rule";
 
-const RESERVED_CORS_ORIGINS: &[&str] = &["tauri://localhost", "http://localhost:5173"];
+/// Origins the controller accepts.
+///
+/// `tauri://localhost` is the production origin on macOS/Linux; Windows ships
+/// the same webview under `http://tauri.localhost`, so both must be listed or
+/// the platform that is not this one silently loses access. The dev server is
+/// included because `npm run tauri dev` loads from Vite.
+///
+/// There is deliberately **no** `"*"`: binding 127.0.0.1 does not protect the
+/// controller from the user's browser. See `core::controller_auth`.
+const RESERVED_CORS_ORIGINS: &[&str] = &[
+    "tauri://localhost",
+    "http://tauri.localhost",
+    "http://localhost:5173",
+];
 const RESERVED_CORS_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
 
 // ----------------------------------------------------------------------------
@@ -377,7 +390,10 @@ pub fn patch_and_sanitize_yaml(raw_yaml: &str) -> Result<String, AppError> {
     insert_str(mapping, "mode", RESERVED_MODE);
     insert_str(mapping, "log-level", RESERVED_LOG_LEVEL);
     insert_bool(mapping, "ipv6", false);
-    insert_str(mapping, "secret", "");
+    // Secret + CORS are owned by `apply_controller_auth`, which also runs on
+    // the active config at every kernel start (a config written by an older
+    // build still carries `secret: ""`).
+    apply_controller_auth(mapping);
 
     // ---- FORCE geo-data keys (v0.4.x refresh pipeline owns these) ----------
     // The whole refresh pipeline is meaningless unless these three agree, so
@@ -386,9 +402,6 @@ pub fn patch_and_sanitize_yaml(raw_yaml: &str) -> Result<String, AppError> {
     insert_bool(mapping, "geodata-mode", RESERVED_GEODATA_MODE);
     insert_str(mapping, "geodata-loader", RESERVED_GEODATA_LOADER);
     insert_bool(mapping, "geo-auto-update", RESERVED_GEO_AUTO_UPDATE);
-
-    // CORS must be in place so the Tauri webview can call the API.
-    inject_cors(mapping);
 
     // ---- FORCE the inbound port ------------------------------------------
     // `mixed-port` is the one inbound port FlexClash owns end to end: the
@@ -467,6 +480,10 @@ fn inject_cors(m: &mut serde_yaml::Mapping) {
         serde_yaml::Value::String("allow-methods".into()),
         serde_yaml::Value::Sequence(methods),
     );
+    // Kept on because the Tauri webviews on some platforms classify their own
+    // loopback request as a private-network one. This no longer widens the
+    // attack surface on its own: `allow-origins` is the boundary, and `"*"` is
+    // gone.
     cors.insert(
         serde_yaml::Value::String("allow-private-network".into()),
         serde_yaml::Value::Bool(true),
@@ -475,6 +492,101 @@ fn inject_cors(m: &mut serde_yaml::Mapping) {
         serde_yaml::Value::String("external-controller-cors".into()),
         serde_yaml::Value::Mapping(cors),
     );
+}
+
+/// Force the controller secret (and the CORS allow-list) into a parsed profile.
+///
+/// Returns `true` when something was written. Called from
+/// `patch_and_sanitize_yaml` for every profile this app saves/activates, from
+/// `inject_tun_config` before the TUN yaml is persisted, and from
+/// `ensure_controller_auth` for configs written by an older build.
+///
+/// Before this existed every config carried `secret: ""` and the controller
+/// answered any origin. A page the user merely visited could then rewrite the
+/// kernel's DNS via `PUT /configs`; see `core::controller_auth` for the full
+/// threat model.
+fn apply_controller_auth(mapping: &mut serde_yaml::Mapping) -> bool {
+    let secret = crate::core::controller_auth::secret().unwrap_or_default();
+    apply_controller_auth_with(mapping, &secret)
+}
+
+/// Implementation with an explicit secret, so tests do not depend on the
+/// process-global state.
+fn apply_controller_auth_with(mapping: &mut serde_yaml::Mapping, secret: &str) -> bool {
+    let mut changed = false;
+
+    let key = |k: &str| serde_yaml::Value::String(k.to_string());
+    if mapping.get(key("secret")).and_then(|v| v.as_str()) != Some(secret) {
+        insert_str(mapping, "secret", secret);
+        changed = true;
+    }
+
+    // Compare the whole origin set, not just "is `*` absent": a stale list
+    // missing the platform's real origin would silently break the webview.
+    let cors_ok = mapping
+        .get(key("external-controller-cors"))
+        .and_then(|v| v.as_mapping())
+        .and_then(|m| m.get(key("allow-origins")))
+        .and_then(|v| v.as_sequence())
+        .is_some_and(|seq| {
+            let actual: Vec<&str> = seq.iter().filter_map(|v| v.as_str()).collect();
+            !actual.contains(&"*")
+                && actual.len() == RESERVED_CORS_ORIGINS.len()
+                && RESERVED_CORS_ORIGINS
+                    .iter()
+                    .all(|wanted| actual.contains(wanted))
+        });
+    if !cors_ok {
+        inject_cors(mapping);
+        changed = true;
+    }
+
+    changed
+}
+
+/// Apply [`apply_controller_auth`] to raw YAML, returning the (possibly
+/// unchanged) text and whether anything was rewritten.
+pub fn apply_controller_auth_yaml(yaml: &str) -> Result<(String, bool), AppError> {
+    let secret = crate::core::controller_auth::secret().unwrap_or_default();
+    apply_controller_auth_yaml_with(yaml, &secret)
+}
+
+/// [`apply_controller_auth_yaml`] with an explicit secret (tests).
+fn apply_controller_auth_yaml_with(yaml: &str, secret: &str) -> Result<(String, bool), AppError> {
+    let mut root: serde_yaml::Value = serde_yaml::from_str(yaml)
+        .map_err(|e| AppError::Config(format!("profile yaml is not valid YAML: {e}")))?;
+    let mapping = root
+        .as_mapping_mut()
+        .ok_or_else(|| AppError::Config("profile root is not a YAML mapping".into()))?;
+    if !apply_controller_auth_with(mapping, secret) {
+        return Ok((yaml.to_string(), false));
+    }
+    let out = serde_yaml::to_string(&root)
+        .map_err(|e| AppError::Config(format!("serialise authenticated yaml: {e}")))?;
+    Ok((out, true))
+}
+
+/// Ensure the config at `path` carries the current secret and CORS list.
+///
+/// Called by `sidecar::start` *after* `ensure_default_config`: that helper
+/// deliberately never rewrites a subscription config, so this is the single
+/// place an already-existing `secret: ""` gets repaired. Idempotent — a config
+/// that already matches is not touched (and keeps its comments).
+///
+/// Returns `false` when the file is missing or already correct.
+pub fn ensure_controller_auth(path: &std::path::Path) -> Result<bool, AppError> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    let (out, changed) = apply_controller_auth_yaml(&raw)?;
+    if changed {
+        let tmp = path.with_extension("yaml.tmp");
+        fs::write(&tmp, out.as_bytes())?;
+        fs::rename(&tmp, path)?;
+    }
+    Ok(changed)
 }
 
 /// Best-effort node count from a sanitised yaml. Counts entries in
@@ -615,7 +727,11 @@ pub fn inject_tun_config(
         include_str!("../../resources/default_mihomo.yaml").to_string()
     };
 
-    let patched = toggle_tun_block(&raw, enable, advanced)?;
+    let toggled = toggle_tun_block(&raw, enable, advanced)?;
+    // The TUN yaml is a *copy* of the active config that the elevated kernel
+    // will run. An active config written by an older build still has an empty
+    // secret, so authenticate it here as well rather than trusting the file.
+    let (patched, _) = apply_controller_auth_yaml(&toggled)?;
 
     let changed = patched != raw;
     if changed {
@@ -1111,6 +1227,75 @@ mod tun_yaml_tests {
 /// to surface subscription fetch progress.
 pub fn log<S: Into<String>>(app: &tauri::AppHandle, line: S) {
     let _ = app.emit(KERNEL_LOG, line.into());
+}
+
+#[cfg(test)]
+mod controller_auth_tests {
+    use super::*;
+
+    const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn secret_and_cors_are_forced_without_dropping_nodes() {
+        let raw = "mode: rule\n\
+                   secret: \"old\"\n\
+                   external-controller-cors:\n\
+                   \x20 allow-origins: [\"*\"]\n\
+                   proxies:\n\
+                   \x20 - name: a\n\
+                   \x20   type: ss\n";
+        let (out, changed) = apply_controller_auth_yaml_with(raw, SECRET).unwrap();
+        assert!(changed, "should rewrite:\n{out}");
+
+        let doc: serde_yaml::Value = serde_yaml::from_str(&out).unwrap();
+        let m = doc.as_mapping().unwrap();
+        assert_eq!(
+            m.get(serde_yaml::Value::String("secret".into()))
+                .and_then(|v| v.as_str()),
+            Some(SECRET)
+        );
+        let origins: Vec<&str> = m
+            .get(serde_yaml::Value::String("external-controller-cors".into()))
+            .and_then(|v| v.as_mapping())
+            .and_then(|c| c.get(serde_yaml::Value::String("allow-origins".into())))
+            .and_then(|v| v.as_sequence())
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(!origins.contains(&"*"), "wildcard survived: {origins:?}");
+        assert!(
+            origins.contains(&"http://tauri.localhost"),
+            "Windows webview origin missing: {origins:?}"
+        );
+        assert!(out.contains("name: a"), "nodes lost:\n{out}");
+    }
+
+    #[test]
+    fn already_authenticated_yaml_is_untouched() {
+        let (first, _) = apply_controller_auth_yaml_with("mode: rule\n", SECRET).unwrap();
+        let (second, changed) = apply_controller_auth_yaml_with(&first, SECRET).unwrap();
+        assert!(!changed, "second pass must be a no-op:\n{second}");
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn sanitize_never_emits_a_wildcard_origin() {
+        let out =
+            patch_and_sanitize_yaml("mode: rule\nproxies:\n  - name: a\n    type: ss\n").unwrap();
+        let doc: serde_yaml::Value = serde_yaml::from_str(&out).unwrap();
+        let origins = doc
+            .as_mapping()
+            .and_then(|m| m.get(serde_yaml::Value::String("external-controller-cors".into())))
+            .and_then(|v| v.as_mapping())
+            .and_then(|c| c.get(serde_yaml::Value::String("allow-origins".into())))
+            .and_then(|v| v.as_sequence())
+            .unwrap();
+        assert!(
+            !origins.iter().any(|v| v.as_str() == Some("*")),
+            "wildcard survived:\n{out}"
+        );
+    }
 }
 
 #[cfg(test)]
