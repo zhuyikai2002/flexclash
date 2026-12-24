@@ -329,6 +329,7 @@ jobs:
 
       - name: 上传到 Alist /flexclash
         env:
+          ALIST_TOKEN: ${{ secrets.ALIST_TOKEN }}
           ALIST_USER: ${{ secrets.ALIST_USER }}
           ALIST_PASS: ${{ secrets.ALIST_PASS }}
         run: |
@@ -337,9 +338,10 @@ jobs:
           import glob, json, os, urllib.parse, urllib.request
 
           base = "https://nas.rikbyte.com:8443"
+          token = os.environ.get("ALIST_TOKEN", "").strip()
           user, pwd = os.environ.get("ALIST_USER", ""), os.environ.get("ALIST_PASS", "")
-          if not user or not pwd:
-              print("未配置 ALIST_USER/ALIST_PASS，跳过 NAS 镜像")
+          if not token and (not user or not pwd):
+              print("未配置 ALIST_TOKEN 或 ALIST_USER/ALIST_PASS，跳过 NAS 镜像")
               raise SystemExit(0)
 
           def api(path, payload):
@@ -350,18 +352,19 @@ jobs:
               )
               return json.loads(urllib.request.urlopen(req, timeout=60).read().decode())
 
-          res = json.loads(
-              urllib.request.urlopen(
-                  urllib.request.Request(
-                      f"{base}/api/auth/login",
-                      data=json.dumps({"username": user, "password": pwd}).encode(),
-                      headers={"Content-Type": "application/json"},
-                  ),
-                  timeout=20,
-              ).read().decode()
-          )
-          assert res.get("code") == 200, f"Alist 登录失败: {res}"
-          token = res["data"]["token"]
+          if not token:
+              res = json.loads(
+                  urllib.request.urlopen(
+                      urllib.request.Request(
+                          f"{base}/api/auth/login",
+                          data=json.dumps({"username": user, "password": pwd}).encode(),
+                          headers={"Content-Type": "application/json"},
+                      ),
+                      timeout=20,
+                  ).read().decode()
+              )
+              assert res.get("code") == 200, f"Alist 登录失败: {res}"
+              token = res["data"]["token"]
 
           api("/api/fs/mkdir", {"path": "/flexclash"})
           listing = api("/api/fs/list", {"path": "/flexclash", "page": 1, "per_page": 500})
