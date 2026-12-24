@@ -303,3 +303,92 @@ jobs:
           curl -sSL -o verify.json \
             "https://github.com/${{ github.repository }}/releases/download/$TAG/latest.json"
           python3 scripts/verify-latest-json-notes.py verify.json
+
+  # ---------------------------------------------------------------------------
+  # 镜像到自建 NAS（Alist）：Release 完成后把本次全部资产推送到 /flexclash。
+  #
+  # 独立 job 而不是塞进矩阵：矩阵里的 `latest.json` 由 tauri-action 合并生成，
+  # 每个平台只知道自己那份；从 Release 回读资产才能拿到合并后的最终清单。
+  # `latest.json` 每次都覆盖（它就是"最新"的载体），其余文件只补缺失。
+  # ---------------------------------------------------------------------------
+  publish-nas:
+    name: Mirror to NAS
+    needs: build
+    if: needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: 下载本次 Release 资产
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p dl
+          gh release download "${{ github.ref_name }}" --repo "$GITHUB_REPOSITORY" --dir dl
+          ls -lh dl
+
+      - name: 上传到 Alist /flexclash
+        env:
+          ALIST_USER: ${{ secrets.ALIST_USER }}
+          ALIST_PASS: ${{ secrets.ALIST_PASS }}
+        run: |
+          set -euo pipefail
+          python3 - << 'PY'
+          import glob, json, os, urllib.parse, urllib.request
+
+          base = "https://nas.rikbyte.com:8443"
+          user, pwd = os.environ.get("ALIST_USER", ""), os.environ.get("ALIST_PASS", "")
+          if not user or not pwd:
+              print("未配置 ALIST_USER/ALIST_PASS，跳过 NAS 镜像")
+              raise SystemExit(0)
+
+          def api(path, payload):
+              req = urllib.request.Request(
+                  f"{base}{path}",
+                  data=json.dumps(payload).encode(),
+                  headers={"Authorization": token, "Content-Type": "application/json"},
+              )
+              return json.loads(urllib.request.urlopen(req, timeout=60).read().decode())
+
+          res = json.loads(
+              urllib.request.urlopen(
+                  urllib.request.Request(
+                      f"{base}/api/auth/login",
+                      data=json.dumps({"username": user, "password": pwd}).encode(),
+                      headers={"Content-Type": "application/json"},
+                  ),
+                  timeout=20,
+              ).read().decode()
+          )
+          assert res.get("code") == 200, f"Alist 登录失败: {res}"
+          token = res["data"]["token"]
+
+          api("/api/fs/mkdir", {"path": "/flexclash"})
+          listing = api("/api/fs/list", {"path": "/flexclash", "page": 1, "per_page": 500})
+          existing = {e["name"] for e in (listing.get("data") or {}).get("content") or []}
+
+          uploaded = skipped = 0
+          for fp in sorted(glob.glob("dl/*")):
+              name = os.path.basename(fp)
+              if name in existing and name != "latest.json":
+                  skipped += 1
+                  continue
+              data = open(fp, "rb").read()
+              remote = f"/flexclash/{name}"
+              ureq = urllib.request.Request(
+                  f"{base}/api/fs/put",
+                  data=data,
+                  method="PUT",
+                  headers={
+                      "Authorization": token,
+                      "File-Path": urllib.parse.quote(remote),
+                      "Content-Type": "application/octet-stream",
+                      "Content-Length": str(len(data)),
+                  },
+              )
+              ures = json.loads(urllib.request.urlopen(ureq, timeout=600).read().decode())
+              assert ures.get("code") == 200, f"上传 {name} 失败: {ures}"
+              uploaded += 1
+              print(f"已上传 {remote}")
+          print(f"完成：上传 {uploaded}，跳过 {skipped}")
+          PY

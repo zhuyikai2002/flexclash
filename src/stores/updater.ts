@@ -15,6 +15,7 @@
 import { defineStore } from 'pinia'
 import type { UpdateInfo, UpdateMode } from '@/bindings'
 import { useNoticesStore } from '@/stores/notices'
+import { useSettingsStore } from '@/stores/settings'
 import {
   checkUpdate,
   downloadUpdate,
@@ -109,7 +110,7 @@ export const useUpdaterStore = defineStore('updater', {
       this.phase = 'checking'
       useNoticesStore().clearSource('updater')
       try {
-        const info = await checkUpdate()
+        const info = await checkUpdate(useSettingsStore().updateSource)
         if (info) {
           this.info = info
           this.phase = 'available'
@@ -136,7 +137,7 @@ export const useUpdaterStore = defineStore('updater', {
       this.progress = 0
       useNoticesStore().clearSource('updater')
       try {
-        const info = await downloadUpdate()
+        const info = await downloadUpdate(useSettingsStore().updateSource)
         this.info = info
         this.progress = 100
         this.phase = 'ready'

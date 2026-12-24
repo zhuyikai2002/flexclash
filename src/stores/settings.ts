@@ -54,42 +54,60 @@ export const TUN_ADVANCED_DEFAULTS: TunAdvancedSettings = {
   dnsHijack: true,
 }
 
+/** Where the in-app updater reads `latest.json` from. */
+export type UpdateSource = 'nas' | 'github'
+
+/** Default source: the self-hosted NAS mirror. */
+export const UPDATE_SOURCE_DEFAULT: UpdateSource = 'nas'
+
 interface SettingsState {
   tunAdvanced: TunAdvancedSettings
+  updateSource: UpdateSource
 }
 
 /** Narrow unknown JSON into the documented shape, field by field. */
-function readPersisted(): TunAdvancedSettings {
-  const read = (raw: string | null): TunAdvancedSettings => {
-    if (!raw) return { ...TUN_ADVANCED_DEFAULTS }
+function readPersisted(): SettingsState {
+  const read = (raw: string | null): SettingsState => {
+    if (!raw) return { tunAdvanced: { ...TUN_ADVANCED_DEFAULTS }, updateSource: UPDATE_SOURCE_DEFAULT }
     try {
-      const parsed = JSON.parse(raw) as { tunAdvanced?: Partial<TunAdvancedSettings> } | null
+      const parsed = JSON.parse(raw) as {
+        tunAdvanced?: Partial<TunAdvancedSettings>
+        updateSource?: unknown
+      } | null
       const t = parsed?.tunAdvanced
       return {
-        strictRoute:
-          typeof t?.strictRoute === 'boolean'
-            ? t.strictRoute
-            : TUN_ADVANCED_DEFAULTS.strictRoute,
-        dnsHijack:
-          typeof t?.dnsHijack === 'boolean' ? t.dnsHijack : TUN_ADVANCED_DEFAULTS.dnsHijack,
+        tunAdvanced: {
+          strictRoute:
+            typeof t?.strictRoute === 'boolean'
+              ? t.strictRoute
+              : TUN_ADVANCED_DEFAULTS.strictRoute,
+          dnsHijack:
+            typeof t?.dnsHijack === 'boolean' ? t.dnsHijack : TUN_ADVANCED_DEFAULTS.dnsHijack,
+        },
+        updateSource:
+          parsed?.updateSource === 'github' || parsed?.updateSource === 'nas'
+            ? parsed.updateSource
+            : UPDATE_SOURCE_DEFAULT,
       }
     } catch {
       // Corrupt payload: fall back rather than throw during store setup.
-      return { ...TUN_ADVANCED_DEFAULTS }
+      return { tunAdvanced: { ...TUN_ADVANCED_DEFAULTS }, updateSource: UPDATE_SOURCE_DEFAULT }
     }
   }
 
-  if (typeof localStorage === 'undefined') return { ...TUN_ADVANCED_DEFAULTS }
+  if (typeof localStorage === 'undefined') {
+    return { tunAdvanced: { ...TUN_ADVANCED_DEFAULTS }, updateSource: UPDATE_SOURCE_DEFAULT }
+  }
   try {
     return read(localStorage.getItem(SETTINGS_STORAGE_KEY))
   } catch {
     // Some privacy modes throw on read as well as write.
-    return { ...TUN_ADVANCED_DEFAULTS }
+    return { tunAdvanced: { ...TUN_ADVANCED_DEFAULTS }, updateSource: UPDATE_SOURCE_DEFAULT }
   }
 }
 
 export const useSettingsStore = defineStore('settings', {
-  state: (): SettingsState => ({ tunAdvanced: readPersisted() }),
+  state: (): SettingsState => readPersisted(),
 
   getters: {
     /** Snapshot suitable for the `enable_tun` / `apply_tun_advanced` IPC
@@ -117,6 +135,11 @@ export const useSettingsStore = defineStore('settings', {
       this.setDnsHijack(!this.tunAdvanced.dnsHijack)
     },
 
+    setUpdateSource(v: UpdateSource): void {
+      this.updateSource = v
+      this.persist()
+    },
+
     /** Write the record back to `localStorage`. Best-effort: a quota /
      *  private-mode failure still leaves the in-memory value usable for
      *  the current session. */
@@ -125,7 +148,7 @@ export const useSettingsStore = defineStore('settings', {
       try {
         localStorage.setItem(
           SETTINGS_STORAGE_KEY,
-          JSON.stringify({ tunAdvanced: this.tunAdvanced }),
+          JSON.stringify({ tunAdvanced: this.tunAdvanced, updateSource: this.updateSource }),
         )
       } catch {
         /* not persistable in this environment — keep the in-memory value */

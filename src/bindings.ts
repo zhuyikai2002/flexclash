@@ -131,14 +131,14 @@ export const commands = {
 	 *  current version is already the latest. Network failures are surfaced as
 	 *  readable errors — never panics, never crashes the renderer.
 	 */
-	checkUpdate: () => typedError<{
+	checkUpdate: (source: string | null) => typedError<{
 	/**  Version announced by the remote feed (e.g. "0.5.0"). */
 	version: string,
 	/**  Version currently installed in this build. */
 	currentVersion: string,
 	/**  Release body / notes, if the feed carries them. */
 	body: string | null,
-} | null, string>(__TAURI_INVOKE("check_update")),
+} | null, string>(__TAURI_INVOKE("check_update", { source })),
 	/**
 	 *  Download (and signature-verify) the latest update, but do NOT install it.
 	 *  The verified bytes are parked in `PendingUpdate` for a later
@@ -146,7 +146,7 @@ export const commands = {
 	 *  cumulative `{ downloaded, total }`; `total` may be null until the server
 	 *  reports a content length.
 	 */
-	downloadUpdate: () => typedError<UpdateInfo, string>(__TAURI_INVOKE("download_update")),
+	downloadUpdate: (source: string | null) => typedError<UpdateInfo, string>(__TAURI_INVOKE("download_update", { source })),
 	/**
 	 *  Install the update downloaded by `download_update`, then let the updater
 	 *  relaunch the app. On Windows `Update::install` runs `ShellExecuteW` and

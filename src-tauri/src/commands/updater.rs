@@ -36,6 +36,24 @@ const UPDATE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 const GITHUB_ENDPOINT: &str =
     "https://github.com/zhuyikai2002/flexclash/releases/latest/download/latest.json";
 
+/// Self-hosted NAS mirror (Alist), the default update source.
+///
+/// Serves the same `latest.json` schema from `/flexclash/`, so switching
+/// between it and GitHub never changes the payload contract.
+const NAS_ENDPOINT: &str = "https://nas.rikbyte.com:8443/flexclash/latest.json";
+
+/// Resolve the endpoint list for a user-selected source.
+///
+/// `None` keeps the historical behaviour (mirror → config → GitHub), `"nas"`
+/// pins the self-hosted mirror, `"github"` pins GitHub Releases.
+fn endpoints_for(app: &AppHandle, source: Option<&str>) -> Vec<url::Url> {
+    match source.map(str::trim) {
+        Some("github") => url::Url::parse(GITHUB_ENDPOINT).into_iter().collect(),
+        Some("nas") => url::Url::parse(NAS_ENDPOINT).into_iter().collect(),
+        _ => update_endpoints(app),
+    }
+}
+
 /// Environment override for the self-hosted mirror.
 ///
 /// Comma or semicolon separated, mirrors first. Deployments that ship the
@@ -118,8 +136,8 @@ fn compose_endpoints(env: Option<&str>, configured: &[String]) -> Vec<url::Url> 
 /// indefinitely. Querying one endpoint per call and falling through on
 /// `Ok(None)` gives the semantics we want: a "no update" from the mirror is not
 /// final until GitHub agrees.
-async fn check_any_endpoint(app: &AppHandle) -> Result<Option<Update>, String> {
-    let endpoints = update_endpoints(app);
+async fn check_any_endpoint(app: &AppHandle, source: Option<&str>) -> Result<Option<Update>, String> {
+    let endpoints = endpoints_for(app, source);
     let mut errors: Vec<String> = Vec::new();
 
     for url in &endpoints {
@@ -246,8 +264,8 @@ pub struct PendingUpdate(pub Mutex<Option<(Update, Vec<u8>)>>);
 /// readable errors — never panics, never crashes the renderer.
 #[tauri::command]
 #[specta::specta]
-pub async fn check_update(app: AppHandle) -> Result<Option<UpdateInfo>, String> {
-    match check_any_endpoint(&app).await {
+pub async fn check_update(app: AppHandle, source: Option<String>) -> Result<Option<UpdateInfo>, String> {
+    match check_any_endpoint(&app, source.as_deref()).await {
         Ok(Some(u)) => Ok(Some(UpdateInfo {
             version: u.version,
             current_version: u.current_version,
@@ -268,8 +286,9 @@ pub async fn check_update(app: AppHandle) -> Result<Option<UpdateInfo>, String> 
 pub async fn download_update(
     app: AppHandle,
     state: State<'_, PendingUpdate>,
+    source: Option<String>,
 ) -> Result<UpdateInfo, String> {
-    let update = check_any_endpoint(&app)
+    let update = check_any_endpoint(&app, source.as_deref())
         .await?
         .ok_or_else(|| "no update available".to_string())?;
 

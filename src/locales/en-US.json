@@ -362,7 +362,10 @@
       "title": "About FlexClash",
       "client_version": "Client Version",
       "update_check": "Check for Updates",
-      "update_action": "Check GitHub Releases",
+      "update_source": "Update source",
+      "update_source_nas": "NAS mirror",
+      "update_source_github": "GitHub Releases",
+      "update_action": "Check for Updates",
       "new_version": "New version v{v} available",
       "update_now": "Update Now",
       "open_repo": "Open repository"

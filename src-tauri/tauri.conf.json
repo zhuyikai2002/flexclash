@@ -34,6 +34,7 @@
   "plugins": {
     "updater": {
       "endpoints": [
+        "https://nas.rikbyte.com:8443/flexclash/latest.json",
         "https://github.com/zhuyikai2002/flexclash/releases/latest/download/latest.json"
       ],
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDFGRkQ4OTJGNDhDMzM5NkYKUldSdk9jTklMNG45SDZtRjdVQ0dxYU5WcmUvUi9FZEF1OHFiaWpqRjNuR3ZlL294RWhMRDdsRGIK"

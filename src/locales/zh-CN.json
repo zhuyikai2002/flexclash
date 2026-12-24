@@ -362,7 +362,10 @@
       "title": "关于 FlexClash",
       "client_version": "客户端版本",
       "update_check": "检查更新",
-      "update_action": "检查 GitHub Releases",
+      "update_source": "更新源",
+      "update_source_nas": "NAS 镜像",
+      "update_source_github": "GitHub Releases",
+      "update_action": "检查更新",
       "new_version": "发现新版本 v{v}",
       "update_now": "立即更新",
       "open_repo": "打开仓库"

@@ -13,6 +13,7 @@
 // ============================================================================
 
 import { commands, type UpdateInfo, type UpdateMode } from '@/bindings'
+import type { UpdateSource } from '@/stores/settings'
 import { call, safeListen, type UnlistenFn } from '@/utils/tauri-bridge'
 
 /** How this build was installed — drives whether self-update is offered.
@@ -28,15 +29,16 @@ export interface UpdateProgress {
   total: number | null
 }
 
-/** Check the feed. `null` means "already on the latest version". */
-export function checkUpdate(): Promise<UpdateInfo | null> {
-  return call(commands.checkUpdate())
+/** Check the feed. `null` means "already on the latest version".
+ *  `source` picks the NAS mirror or GitHub Releases. */
+export function checkUpdate(source: UpdateSource): Promise<UpdateInfo | null> {
+  return call(commands.checkUpdate(source))
 }
 
 /** Download (and verify) the latest update without installing. Resolves with
  *  the update descriptor once the bytes are safely parked on the Rust side. */
-export function downloadUpdate(): Promise<UpdateInfo> {
-  return call(commands.downloadUpdate())
+export function downloadUpdate(source: UpdateSource): Promise<UpdateInfo> {
+  return call(commands.downloadUpdate(source))
 }
 
 /** Install the already-downloaded update. On Windows this launches the NSIS

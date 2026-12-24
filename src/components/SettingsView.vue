@@ -739,6 +739,33 @@ onUnmounted(() => {
             {{ t('settings.about.update_check') }}
           </div>
 
+          <!-- Update feed selector: self-hosted NAS mirror (default) or GitHub
+               Releases. Persisted in the settings store and passed to the Rust
+               `check_update` / `download_update` commands. -->
+          <div class="mt-2 flex items-center gap-1 rounded-lg border border-white/5 bg-black/20 p-1">
+            <span class="px-2 text-[10px] text-zinc-500">{{ t('settings.about.update_source') }}</span>
+            <button
+              type="button"
+              @click="settings.setUpdateSource('nas')"
+              :class="[
+                'rounded-md px-2 py-1 text-[11px] transition-colors',
+                settings.updateSource === 'nas'
+                  ? 'bg-white/10 text-zinc-100'
+                  : 'text-zinc-500 hover:text-zinc-300',
+              ]"
+            >{{ t('settings.about.update_source_nas') }}</button>
+            <button
+              type="button"
+              @click="settings.setUpdateSource('github')"
+              :class="[
+                'rounded-md px-2 py-1 text-[11px] transition-colors',
+                settings.updateSource === 'github'
+                  ? 'bg-white/10 text-zinc-100'
+                  : 'text-zinc-500 hover:text-zinc-300',
+              ]"
+            >{{ t('settings.about.update_source_github') }}</button>
+          </div>
+
           <!-- Primary action + optional "view details" (the changelog now lives
                in UpdateDialog, not inline, so the card stays compact).
                Package-managed installs get guidance instead of a button that
