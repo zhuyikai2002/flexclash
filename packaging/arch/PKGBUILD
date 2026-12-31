@@ -18,7 +18,7 @@
 # uploads FlexClash_<version>_amd64.deb).
 
 pkgname=flexclash-bin
-pkgver=0.6.3
+pkgver=0.7.5
 pkgrel=1
 pkgdesc="Lightweight Mihomo (Clash Meta) proxy client with TUN mode support"
 arch=('x86_64')

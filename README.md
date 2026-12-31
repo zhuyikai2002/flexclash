@@ -4,7 +4,7 @@
 
 基于 Tauri 2 与 Vue 3 的 Mihomo（Clash Meta）桌面代理客户端
 
-仓库当前版本：**0.7.4**（`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 三处一致）
+仓库当前版本：**0.7.5**（`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json` 三处一致）
 
 [License: MIT](./LICENSE)
 
@@ -58,7 +58,7 @@ cd flexclash/packaging/arch
 makepkg -si
 ```
 
-> ⚠️ `packaging/arch/PKGBUILD` 里的 `pkgver` 目前仍固定为 `0.6.3`，落后于仓库版本 `0.7.4`。直接 `makepkg -si` 会去下载 `v0.6.3` 的 `.deb`，安装前请按需手改 `pkgver`（并同步 `sha256sums_x86_64`，目前为 `SKIP`），或等打包文件更新后再安装。
+> ℹ️ `packaging/arch/PKGBUILD` 的 `pkgver` 跟随本次发版同步（`0.7.5`），`makepkg -si` 会下载 `v0.7.5` 的 `.deb`。该校验和目前仍是 `SKIP`——发布产物的哈希在构建前无法预知；若你自行核对过下载内容，可把 `sha256sums_x86_64` 换成实际值。
 
 ## 架构概览
 
