@@ -68,8 +68,14 @@ pub fn apply_performance_mode<R: Runtime>(app: AppHandle<R>, enabled: bool) -> R
     {
         // Linux has no native material in this build; the CSS layer is the
         // whole story there, so the command is a logged no-op.
+        //
+        // `enabled` is logged rather than dropped: on the platforms without a
+        // native material it is the only observable of the call, and an unused
+        // parameter here is a hard error under `-D warnings` on Linux CI.
         let _ = &window;
-        eprintln!("[perf] native backdrop is platform-managed; nothing to change");
+        eprintln!(
+            "[perf] low-performance mode {enabled}; native backdrop is platform-managed here"
+        );
     }
 
     Ok(())
