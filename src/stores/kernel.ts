@@ -165,6 +165,24 @@ export const useKernelStore = defineStore('kernel', {
   },
 
   actions: {
+    /**
+     * Append log lines, keeping only the newest `LOG_CAP`.
+     *
+     * The log panel is a fixed-height, 120-line window, so a batch of 4096
+     * kernel lines has exactly 120 useful outcomes. The old code pushed every
+     * line into the reactive array and then spliced the front off — thousands
+     * of proxy traps, thousands of `splice` array moves, and one render for
+     * every intermediate state. Here the formatting happens *after* the trim
+     * (call sites pass at most `LOG_CAP` entries) and the whole result is
+     * assigned once, which is a single reactive trigger.
+     */
+    appendLogs(lines: string[]): void {
+      if (lines.length === 0) return
+      const tail = lines.length > LOG_CAP ? lines.slice(-LOG_CAP) : lines
+      const merged = this.recentLogs.concat(tail)
+      this.recentLogs = merged.length > LOG_CAP ? merged.slice(-LOG_CAP) : merged
+    },
+
     /** Called once on app mount. Subscribes events + syncs initial state. */
     async init(): Promise<void> {
       await this.subscribeEvents()
@@ -283,10 +301,7 @@ export const useKernelStore = defineStore('kernel', {
 
       _unlisteners.push(
         await safeListen<string>('kernel://log', (e) => {
-          this.recentLogs.push(e.payload)
-          if (this.recentLogs.length > LOG_CAP) {
-            this.recentLogs.splice(0, this.recentLogs.length - LOG_CAP)
-          }
+          this.appendLogs([e.payload])
         }),
       )
 
@@ -314,9 +329,9 @@ export const useKernelStore = defineStore('kernel', {
               toPort: e.payload.to_port,
               needsRestart: true,
             }
-            this.recentLogs.push(
+            this.appendLogs([
               `[config] schema bumped v${e.payload.from_version} → v${e.payload.to_version} — restart kernel to apply`,
-            )
+            ])
           }
         }),
       )
@@ -326,12 +341,10 @@ export const useKernelStore = defineStore('kernel', {
         // 500 ms). The `kernel://log` channel above still carries FlexClash's
         // own `[sidecar]` / `[ingest]` banners; this one carries the kernel's.
         await safeListenEvent(events.logBatch, (e) => {
-          for (const entry of e.payload) {
-            this.recentLogs.push(`[${entry.level}] ${entry.message}`)
-          }
-          if (this.recentLogs.length > LOG_CAP) {
-            this.recentLogs.splice(0, this.recentLogs.length - LOG_CAP)
-          }
+          // Trim *before* formatting: formatting all 4096 lines to keep the
+          // last 120 is 3976 wasted template strings per burst.
+          const kept = e.payload.length > LOG_CAP ? e.payload.slice(-LOG_CAP) : e.payload
+          this.appendLogs(kept.map((entry) => `[${entry.level}] ${entry.message}`))
         }),
       )
 
@@ -339,9 +352,9 @@ export const useKernelStore = defineStore('kernel', {
         await safeListen<{ code: number | null; signal: number | null }>(
           'kernel://terminated',
           (e) => {
-            this.recentLogs.push(
+            this.appendLogs([
               `[terminated] code=${e.payload.code ?? 'null'} signal=${e.payload.signal ?? 'null'}`,
-            )
+            ])
             // No restart decision here — the Rust supervisor owns recovery.
           },
         ),

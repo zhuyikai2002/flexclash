@@ -96,6 +96,10 @@ pub fn run() {
                 let _ = win.show();
                 let _ = win.unminimize();
                 let _ = win.set_focus();
+                // A second launch means somebody wants to *see* the app: the
+                // UI-only event stream has to resume, and the state watcher is
+                // nudged so the first frame back is not a stale snapshot.
+                crate::core::renderer_gate::set_visible(true);
             }
         }))
         .manage(SidecarHandle::new())
@@ -214,7 +218,13 @@ pub fn run() {
                     // sampler hasn't written its first row yet.
                     handle.manage(db.clone());
                     match crate::store::spawn_sampler(&handle, db) {
-                        Ok(_h) => eprintln!("[startup] history sampler started"),
+                        Ok(sampler) => {
+                            // Managed, not dropped: `reset_application` and the
+                            // exit hook have to be able to stop the loop before
+                            // the SQLite file is deleted under it.
+                            handle.manage(sampler);
+                            eprintln!("[startup] history sampler started");
+                        }
                         Err(e) => eprintln!("[startup] history sampler spawn failed: {e}"),
                     }
                 }
@@ -225,7 +235,9 @@ pub fn run() {
                     eprintln!("[startup] history db open failed: {e}, using in-memory fallback");
                     if let Ok(memdb) = HistoryDb::open_in_memory() {
                         handle.manage(memdb.clone());
-                        let _ = crate::store::spawn_sampler(&handle, memdb);
+                        if let Ok(sampler) = crate::store::spawn_sampler(&handle, memdb) {
+                            handle.manage(sampler);
+                        }
                     }
                 }
             }
@@ -340,6 +352,9 @@ pub fn run() {
                     eprintln!("[startup] --silent detected, hiding main window");
                     let _ = win.hide();
                 }
+                // Autostart at login is the canonical "nobody is looking"
+                // case: from the very first frame, UI-only emits are skipped.
+                crate::core::renderer_gate::set_visible(false);
             }
 
             // M7/M9: defensive route sweep. `sweep_residual_routes` refuses to

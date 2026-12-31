@@ -335,3 +335,66 @@ aside.app-sidebar {
   user-select: text;
   cursor: text;
 }
+
+/* ============================================================================
+ * PERFORMANCE MODE (old integrated GPUs: Surface Pro 4, pre-Ice-Lake laptops)
+ * ============================================================================
+ *  Contract with `stores/settings.ts`: the root gets `.perf-mode` and the
+ *  backend drops the native window material (`apply_performance_mode`). This
+ *  block is the other half of that switch.
+ *
+ *  Why both halves are needed: Mica / Acrylic make DWM blur the desktop behind
+ *  the whole window on every damaged frame, and every CSS `backdrop-filter`
+ *  samples that result again. Removing only one layer leaves the other running,
+ *  so the app still pays the compositor cost it was supposed to shed.
+ *
+ *  Everything here is a *subtraction*. Colours come from the existing tokens
+ *  (raised to fully opaque), so the layout, contrast ramp and component
+ *  classes are unchanged — only the blur, the shadows and the looping
+ *  decorative animations are gone.
+ * ============================================================================ */
+html.perf-mode {
+  /* Shell / card / panel / popover surfaces: same hues, alpha 1. */
+  --glass-shell-bg: #121218;
+  --glass-shell-bg-strong: #0c0c11;
+  --glass-card-bg: #1e2028;
+  --glass-card-bg-hover: #2a2d38;
+  --glass-panel-bg: #16181f;
+  --glass-popover-bg: #16171e;
+  --glass-row-bg: #0e1015;
+  --glass-row-bg-hover: rgba(255, 255, 255, 0.06);
+
+  /* Depth without a blur: a shadow that must be recomputed on scroll is the
+     other half of the compositor cost. */
+  --glass-shadow: none;
+  --glass-shadow-lg: 0 2px 8px rgba(0, 0, 0, 0.35);
+
+  /* Any rule that still says `backdrop-filter: var(--glass-blur)` degrades to
+     `none` instead of needing an override per component. */
+  --glass-blur: none;
+  --glass-blur-lg: none;
+}
+
+/* Tailwind's own `backdrop-blur-*` utilities (and the literal blur in
+   `.glass-scrim`) bypass the tokens, so they are switched off wholesale. */
+html.perf-mode *,
+html.perf-mode *::before,
+html.perf-mode *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* Decorative loops: a pulsing ring and a pinging dot repaint continuously even
+   while the window never changes. Progress spinners (`animate-spin`) stay —
+   they convey that work is happening, not decoration. */
+html.perf-mode .animate-ping,
+html.perf-mode .animate-pulse {
+  animation: none !important;
+}
+
+/* Smooth scrolling re-rasterises large blurred surfaces per frame; with the
+   blur gone it is only wasted input smoothing. */
+html.perf-mode .scroll-area,
+html.perf-mode .app-main {
+  scroll-behavior: auto;
+}

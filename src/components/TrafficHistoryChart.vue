@@ -18,6 +18,22 @@ let ro: ResizeObserver | null = null
 let dpr = 1
 let cssW = 0
 let cssH = 0
+/**
+ * Pending animation frame. Every trigger (resize, data, range, hover) folds
+ * into at most one paint per frame: a mouse move across a bucket boundary used
+ * to re-run the whole path build synchronously, and a resize delivered two
+ * callbacks (canvas size + redraw) per observer tick.
+ */
+let rafId: number | null = null
+
+/** Coalesce a redraw into the next animation frame. */
+function scheduleDraw() {
+  if (rafId !== null) return
+  rafId = requestAnimationFrame(() => {
+    rafId = null
+    draw()
+  })
+}
 
 const buckets = computed(() => history.current?.buckets ?? [])
 const bucketMs = computed(() => history.current?.bucket_ms ?? 60_000)
@@ -46,7 +62,7 @@ function resize() {
   canvas.value.height = Math.max(1, Math.floor(cssH * dpr))
   canvas.value.style.width  = cssW + 'px'
   canvas.value.style.height = cssH + 'px'
-  draw()
+  scheduleDraw()
 }
 
 function draw() {
@@ -148,12 +164,21 @@ function onMove(e: MouseEvent) {
   const W = cssW - PAD_L - PAD_R
   const ratio = Math.max(0, Math.min(1, (x - PAD_L) / W))
   const idx = Math.round(ratio * (bs.length - 1))
+  // Same bucket as the current hover marker: the dashed guide line and the
+  // series are pixel-identical, so repainting them would be pure heat. Only
+  // the tooltip's own position changes, and Vue handles that.
+  if (hover.value && hover.value.idx === idx) {
+    hover.value = { x: e.clientX, y: e.clientY, idx }
+    return
+  }
   hover.value = { x: e.clientX, y: e.clientY, idx }
-  draw()
+  scheduleDraw()
 }
 
 function onLeave() {
-  if (hover.value) { hover.value = null; draw() }
+  if (!hover.value) return
+  hover.value = null
+  scheduleDraw()
 }
 
 onMounted(() => {
@@ -161,8 +186,15 @@ onMounted(() => {
   if (wrap.value) ro.observe(wrap.value)
   resize()
 })
-onBeforeUnmount(() => { ro?.disconnect(); ro = null })
-watch(() => [history.current, history.range], () => { hover.value = null; draw() })
+onBeforeUnmount(() => {
+  ro?.disconnect()
+  ro = null
+  if (rafId !== null) {
+    cancelAnimationFrame(rafId)
+    rafId = null
+  }
+})
+watch(() => [history.current, history.range], () => { hover.value = null; scheduleDraw() })
 
 const rangeOptions = [
   { id: '1h'  as const, label: t('stats.range.1h') },

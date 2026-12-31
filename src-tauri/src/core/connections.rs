@@ -294,17 +294,15 @@ fn base_url() -> String {
 
 /// Fire one request and return the raw body bytes (empty on 204).
 async fn request(method: reqwest::Method, path: &str, timeout_ms: u64) -> Result<Vec<u8>> {
-    let client = reqwest::Client::builder()
-        // Local controller calls must never be routed through a system /
-        // environment proxy, or loopback requests get forwarded to the
-        // proxy port and fail with a connect error.
-        .no_proxy()
-        .timeout(Duration::from_millis(timeout_ms))
-        .build()
-        .map_err(|e| AppError::Mihomo(format!("build http client: {e}")))?;
+    // Shared, no-proxy controller client (see `core::controller_client`). The
+    // per-request builder this replaces also rebuilt the connection pool, so
+    // every 2-second connections poll opened a new loopback connection.
+    let client = crate::core::controller_client::client();
 
     let url = format!("{}{}", base_url(), path);
-    let mut req = client.request(method, &url);
+    let mut req = client
+        .request(method, &url)
+        .timeout(Duration::from_millis(timeout_ms));
     if let Some(auth) = crate::core::controller_auth::bearer() {
         req = req.header("Authorization", auth);
     }

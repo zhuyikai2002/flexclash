@@ -78,6 +78,56 @@ impl SamplerHandle {
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
     }
+
+    /// Cancel, then wait (bounded) until the sample loop has actually stopped.
+    ///
+    /// Without this the caller only *asks* the task to stop and immediately
+    /// deletes the SQLite file underneath it — the delete races an insert that
+    /// is already inside `HistoryDb`, and on Windows the open handle can make
+    /// the removal itself fail. The loop polls its cancel flag inside its
+    /// sleep, so this normally returns in well under the sample interval.
+    pub async fn cancel_and_wait(&self, timeout: Duration) -> bool {
+        self.cancel();
+        let deadline = tokio::time::Instant::now() + timeout;
+        while self.is_running() {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        true
+    }
+
+    /// Blocking twin of [`Self::cancel_and_wait`], for exit paths that are not
+    /// allowed to be async (the Tauri `RunEvent` / close hook).
+    pub fn cancel_and_wait_blocking(&self, timeout: Duration) -> bool {
+        self.cancel();
+        let deadline = std::time::Instant::now() + timeout;
+        while self.is_running() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+}
+
+/// Sleep up to `total`, returning early as soon as the sampler is cancelled.
+///
+/// A plain `tokio::time::sleep(SAMPLE_INTERVAL)` made shutdown take up to five
+/// seconds, which is far longer than the history DB wipe can afford to wait.
+async fn sleep_or_cancel(handle: &SamplerHandle, total: Duration) {
+    const STEP: Duration = Duration::from_millis(200);
+    let mut left = total;
+    while left > Duration::ZERO {
+        if handle.cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        let slice = left.min(STEP);
+        tokio::time::sleep(slice).await;
+        left = left.saturating_sub(slice);
+    }
 }
 
 /// Spawn the sampler + pruner background tasks. Returns a handle for
@@ -104,21 +154,9 @@ pub fn spawn<R: Runtime>(app: &AppHandle<R>, db: HistoryDb) -> Result<SamplerHan
 }
 
 async fn sample_loop<R: Runtime>(handle: SamplerHandle, db: HistoryDb, app: AppHandle<R>) {
-    let client = match reqwest::Client::builder()
-        // Local controller call: bypass any system / environment proxy.
-        .no_proxy()
-        .timeout(Duration::from_secs(2))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("[sampler] reqwest build failed: {e}");
-            return;
-        }
-    };
     let url = traffic_url();
     while !handle.cancel.load(Ordering::SeqCst) {
-        match fetch_and_record(&client, &db, &url).await {
+        match fetch_and_record(crate::core::controller_client::client(), &db, &url).await {
             Ok(()) => {}
             Err(e) => {
                 let _ = app.emit(
@@ -127,7 +165,7 @@ async fn sample_loop<R: Runtime>(handle: SamplerHandle, db: HistoryDb, app: AppH
                 );
             }
         }
-        tokio::time::sleep(SAMPLE_INTERVAL).await;
+        sleep_or_cancel(&handle, SAMPLE_INTERVAL).await;
     }
     eprintln!("[sampler] cancelled, exiting loop");
 }
@@ -137,8 +175,15 @@ async fn fetch_and_record(
     db: &HistoryDb,
     url: &str,
 ) -> std::result::Result<(), SampleError> {
-    let resp = client
-        .get(url)
+    // Same shared client as every other controller call: no system proxy, and
+    // the bearer header the controller now requires. Without it `/traffic`
+    // answers 401 and history stops recording — silently, because the only
+    // symptom is a gap in the chart hours later.
+    let mut req = client.get(url);
+    if let Some(bearer) = crate::core::controller_auth::bearer() {
+        req = req.header(reqwest::header::AUTHORIZATION, bearer);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| SampleError::Unreachable(e.to_string()))?;
@@ -161,8 +206,17 @@ async fn fetch_and_record(
     let bytes_up = up.saturating_mul(SAMPLE_INTERVAL.as_secs() as i64);
     let bytes_dn = down.saturating_mul(SAMPLE_INTERVAL.as_secs() as i64);
     let ts = migrations::now_ms();
-    db.insert_sample(ts, bytes_up, bytes_dn)
-        .map_err(|e| SampleError::Db(e.to_string()))?;
+    // The write runs on a blocking thread: `HistoryDb` is a synchronous
+    // `Mutex<Connection>`, and a slow disk (or a WAL checkpoint) would
+    // otherwise stall one of tokio's worker threads — which also serve the
+    // kernel ingest and the WebSocket supervisors. The mutex still serialises
+    // inserts against queries; only the thread that waits changes.
+    let writer = db.clone();
+    let written =
+        tauri::async_runtime::spawn_blocking(move || writer.insert_sample(ts, bytes_up, bytes_dn))
+            .await
+            .map_err(|e| SampleError::Db(format!("insert task: {e}")))?;
+    written.map_err(|e| SampleError::Db(e.to_string()))?;
     Ok(())
 }
 
@@ -171,16 +225,23 @@ async fn prune_loop<R: Runtime>(cancel: Arc<AtomicBool>, db: HistoryDb, app: App
     // doesn't immediately drop 5 rows of bootstrap data.
     tokio::time::sleep(PRUNE_INTERVAL).await;
     while !cancel.load(Ordering::SeqCst) {
-        match db.prune() {
-            Ok(n) if n > 0 => {
+        // A `DELETE` over a month of rows is the longest statement this app
+        // runs; off the async runtime it cannot stall an await elsewhere.
+        let pruner = db.clone();
+        let outcome = tauri::async_runtime::spawn_blocking(move || pruner.prune()).await;
+        match outcome {
+            Ok(Ok(n)) if n > 0 => {
                 let _ = app.emit(
                     crate::events::KERNEL_LOG,
                     format!("[history] pruned {n} aged sample(s)"),
                 );
             }
-            Ok(_) => {}
-            Err(e) => {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
                 eprintln!("[sampler] prune failed: {e}");
+            }
+            Err(e) => {
+                eprintln!("[sampler] prune task failed: {e}");
             }
         }
         tokio::time::sleep(PRUNE_INTERVAL).await;

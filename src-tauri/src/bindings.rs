@@ -137,6 +137,11 @@ pub fn builder() -> Builder<tauri::Wry> {
             crate::commands::desktop::sweep_residual_routes,
             crate::commands::desktop::set_close_behavior::<tauri::Wry>,
             crate::commands::desktop::set_tray_language::<tauri::Wry>,
+            // -- rendering cost ---------------------------------------------
+            // Drops/restores the native window material (Mica / Acrylic /
+            // Liquid Glass). Purely a compositor switch: no kernel, TUN or
+            // proxy behaviour changes with it.
+            crate::commands::performance::apply_performance_mode::<tauri::Wry>,
             // -- TUN -------------------------------------------------------
             crate::commands::tun::get_tun_state::<tauri::Wry>,
             crate::commands::tun::enable_tun::<tauri::Wry>,

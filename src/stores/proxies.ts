@@ -196,6 +196,17 @@ const SORT_THROTTLE_MS = 400
  */
 let sortTimer: ReturnType<typeof setTimeout> | null = null
 
+/**
+ * Shared in-flight proxy-tree fetch. Two independent triggers race here by
+ * design — `ProxyGroups` (mount / kernel-up) and `ProfileManager` (after an
+ * import or an activation) — so without a shared promise an older tree can
+ * resolve last and replace the newer one.
+ */
+let proxiesInflight: Promise<void> | null = null
+
+/** Request id for that shared slot; a superseded tree is discarded. */
+let proxiesSeq = 0
+
 // ---------------------------------------------------------------------------
 // Stream subscription (process-wide, created once)
 // ---------------------------------------------------------------------------
@@ -373,10 +384,23 @@ export const useProxiesStore = defineStore('proxies', {
     },
 
     async fetchProxies(): Promise<void> {
+      if (proxiesInflight) return proxiesInflight
+      const run = this.fetchProxyTree(++proxiesSeq)
+      proxiesInflight = run
+      return run
+    },
+
+    /**
+     * One full proxy-tree read. `seq` is the id `fetchProxies` took: a tree
+     * that resolves after a newer fetch started is dropped rather than
+     * installed over it.
+     */
+    async fetchProxyTree(seq: number): Promise<void> {
       this.loading = true
       useNoticesStore().clearSource('proxies')
       try {
         const r = await getProxies()
+        if (seq !== proxiesSeq) return
         this.byName = r.proxies
         this.stale = false
 
@@ -405,9 +429,12 @@ export const useProxiesStore = defineStore('proxies', {
         // stale — and in `latency_asc` mode the new group needs one.
         this.scheduleSort(true)
       } catch (e) {
-        useNoticesStore().raiseError('proxies', e)
+        if (seq === proxiesSeq) useNoticesStore().raiseError('proxies', e)
       } finally {
-        this.loading = false
+        if (seq === proxiesSeq) {
+          this.loading = false
+          proxiesInflight = null
+        }
       }
     },
 

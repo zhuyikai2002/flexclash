@@ -29,6 +29,29 @@ const SIDECAR_NAME: &str = "mihomo";
 const DEFAULT_CONFIG_FILE: &str = "config.yaml";
 const LOG_TAIL_CAP: usize = 200;
 
+/// Persisted kernel/init log, next to `config.yaml` in the work dir.
+const RUNTIME_LOG: &str = "runtime.log";
+/// Previous generation, kept for exactly one rotation.
+const RUNTIME_LOG_OLD: &str = "runtime.log.old";
+/// Rotate at 5 MB. A busy kernel emits a few hundred KB an hour, so this is
+/// several days of history even with `log-level: info`; the cap matters on a
+/// machine that runs for weeks, where the unbounded original grew without
+/// limit.
+const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
+
+/// The open `runtime.log` handle plus the byte count the writer owns.
+///
+/// Kept in the sidecar state (behind the same mutex as everything else) so the
+/// hot path does not reopen the file per line: `create + append + open` per
+/// kernel log line, inside the mutex, was both a syscall storm and a lock
+/// convoy. The size is tracked here rather than via `metadata()` per line for
+/// the same reason.
+struct LogSink {
+    path: PathBuf,
+    file: std::fs::File,
+    bytes: u64,
+}
+
 /// Expected external-controller port. The frontend hard-codes the same value
 /// in `src/services/clash.ts`. If either drifts, `ensure_default_config` will
 /// rewrite the on-disk yaml and emit `ConfigRefreshPayload`.
@@ -110,6 +133,12 @@ pub struct SidecarInner {
     pub config_path: Option<PathBuf>,
     /// Bounded ring buffer of recent log lines, kept for crash diagnostics.
     pub recent_log_tail: Vec<String>,
+    /// Cached handle of `<work_dir>/runtime.log`. `None` until the first line
+    /// (or after a rotation / a failed write reopens it lazily).
+    log_sink: Option<LogSink>,
+    /// One-shot latch: the first open/write failure is reported, later ones
+    /// are not — a full disk must not also flood stderr once per log line.
+    log_write_failed: bool,
     /// Monotonic launch counter. The drain task snapshots it at spawn; on
     /// `Terminated` it only acts if it is still the latest launch, so a stale
     /// task from a superseded `start()` cannot clobber a newer state.
@@ -134,6 +163,8 @@ impl Default for SidecarInner {
             work_dir: None,
             config_path: None,
             recent_log_tail: Vec::new(),
+            log_sink: None,
+            log_write_failed: false,
             generation: 0,
             stop_requested: false,
             crash_tx,
@@ -276,19 +307,122 @@ impl SidecarHandle {
         g.recent_log_tail.push(line.clone());
         // Persist every kernel/init log line to <work_dir>/runtime.log so a
         // crash's real cause survives process teardown (the ring buffer is
-        // memory-only). Writing is best-effort and unbuffered per line.
-        if let Some(dir) = &g.work_dir {
-            use std::io::Write;
-            if let Ok(f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dir.join("runtime.log"))
-            {
-                let mut f = f;
-                let _ = writeln!(f, "{line}");
+        // memory-only). Best-effort: a failure is reported once, never per
+        // line.
+        let Some(dir) = g.work_dir.clone() else {
+            return;
+        };
+        append_log(&mut g, &dir, &line);
+    }
+
+    /// Release the cached `runtime.log` handle.
+    ///
+    /// `Reset Application` deletes the log files, and Windows refuses to
+    /// remove a file another handle still has open — so the wipe has to close
+    /// ours first. The next `push_log` reopens it lazily.
+    pub fn close_log_file(&self) {
+        self.lock().log_sink = None;
+    }
+}
+
+/// Append one line to `runtime.log`, opening / rotating the file as needed.
+///
+/// Failure policy: the first failure clears the cached handle (so the next
+/// line retries the open) and is reported once on stderr. Reporting is
+/// deliberately *not* routed through `push_log` — that would recurse, and a
+/// disk-full loop must not amplify itself.
+fn append_log(g: &mut SidecarInner, dir: &Path, line: &str) {
+    use std::io::Write;
+
+    let path = dir.join(RUNTIME_LOG);
+
+    // A work-dir change (first start, or a reset) invalidates the handle.
+    if g.log_sink.as_ref().is_some_and(|s| s.path != path) {
+        g.log_sink = None;
+    }
+
+    if g.log_sink.is_none() {
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            Ok(file) => {
+                let bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+                g.log_sink = Some(LogSink {
+                    path: path.clone(),
+                    file,
+                    bytes,
+                });
+            }
+            Err(e) => {
+                report_log_failure(g, &path, &e);
+                return;
             }
         }
     }
+
+    // Rotate *before* the write that would cross the cap. The handle must be
+    // dropped first: Windows will not rename a file that is still open.
+    if g.log_sink
+        .as_ref()
+        .is_some_and(|s| s.bytes >= LOG_ROTATE_BYTES)
+    {
+        g.log_sink = None;
+        let old = dir.join(RUNTIME_LOG_OLD);
+        let _ = std::fs::remove_file(&old);
+        if let Err(e) = std::fs::rename(&path, &old) {
+            report_log_failure(g, &path, &e);
+            return;
+        }
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            Ok(file) => {
+                g.log_sink = Some(LogSink {
+                    path: path.clone(),
+                    file,
+                    bytes: 0,
+                })
+            }
+            Err(e) => {
+                report_log_failure(g, &path, &e);
+                return;
+            }
+        }
+    }
+
+    let written = match g.log_sink.as_mut() {
+        Some(sink) => writeln!(sink.file, "{line}"),
+        None => return,
+    };
+    match written {
+        Ok(()) => {
+            if let Some(sink) = g.log_sink.as_mut() {
+                sink.bytes = sink.bytes.saturating_add(line.len() as u64 + 1);
+            }
+            g.log_write_failed = false;
+        }
+        Err(e) => {
+            // Drop the handle so the next line reopens instead of retrying a
+            // descriptor the OS has already rejected.
+            g.log_sink = None;
+            report_log_failure(g, &path, &e);
+        }
+    }
+}
+
+fn report_log_failure(g: &mut SidecarInner, path: &Path, err: &dyn std::fmt::Display) {
+    if g.log_write_failed {
+        return;
+    }
+    g.log_write_failed = true;
+    eprintln!(
+        "[sidecar] WARNING: cannot write {} ({err}); kernel log persistence degraded",
+        path.display()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -544,17 +678,25 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, handle: SidecarHandle) -> Res
                 CommandEvent::Stdout(bytes) => {
                     let line = String::from_utf8_lossy(&bytes).into_owned();
                     handle_for_task.push_log(line.clone());
-                    let _ = app_for_task.emit(crate::events::KERNEL_LOG, line);
+                    // UI-only: `runtime.log` already holds the durable copy,
+                    // and a chatty kernel must not wake a hidden WebView.
+                    if crate::core::renderer_gate::active() {
+                        let _ = app_for_task.emit(crate::events::KERNEL_LOG, line);
+                    }
                 }
                 CommandEvent::Stderr(bytes) => {
                     let line = String::from_utf8_lossy(&bytes).into_owned();
                     handle_for_task.push_log(line.clone());
-                    let _ = app_for_task.emit(crate::events::KERNEL_LOG, line);
+                    if crate::core::renderer_gate::active() {
+                        let _ = app_for_task.emit(crate::events::KERNEL_LOG, line);
+                    }
                 }
                 CommandEvent::Error(s) => {
                     let line = format!("[sidecar-error] {s}");
                     handle_for_task.push_log(line.clone());
-                    let _ = app_for_task.emit(crate::events::KERNEL_LOG, line);
+                    if crate::core::renderer_gate::active() {
+                        let _ = app_for_task.emit(crate::events::KERNEL_LOG, line);
+                    }
                 }
                 CommandEvent::Terminated(TerminatedPayload { code, signal }) => {
                     // A stale drain task — superseded by a newer `start()` —
@@ -847,5 +989,44 @@ mod config_port_tests {
     fn unparseable_yaml_is_left_alone() {
         // must never be the thing that destroys a config it cannot read
         assert!(!has_foreign_inbound_port("this: [is: not: yaml"));
+    }
+}
+
+#[cfg(test)]
+mod runtime_log_tests {
+    use super::*;
+
+    /// `runtime.log` is bounded: once it passes the cap, the next line rotates
+    /// it to exactly one `.old` generation and restarts the live file empty.
+    ///
+    /// Before this the file was opened per line and never rotated, so a client
+    /// left running for weeks grew it without limit — the one unbounded
+    /// artefact in the log path.
+    #[test]
+    fn crossing_the_cap_rotates_to_a_single_old_generation() {
+        let dir =
+            std::env::temp_dir().join(format!("flexclash-runtime-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp work dir");
+
+        let handle = SidecarHandle::new();
+        handle.lock().work_dir = Some(dir.clone());
+
+        // One line over the cap, so the *next* append sees `bytes >= cap`.
+        handle.push_log("x".repeat(LOG_ROTATE_BYTES as usize + 1));
+        assert!(dir.join(RUNTIME_LOG).exists());
+
+        handle.push_log("after rotation".to_string());
+
+        let old = dir.join(RUNTIME_LOG_OLD);
+        assert!(old.exists(), "the previous generation must be kept as .old");
+        assert!(
+            std::fs::metadata(&old).map(|m| m.len()).unwrap_or(0) > LOG_ROTATE_BYTES,
+            "the rotated file keeps the full previous generation"
+        );
+        let current = std::fs::read_to_string(dir.join(RUNTIME_LOG)).unwrap_or_default();
+        assert_eq!(current.trim_end(), "after rotation");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

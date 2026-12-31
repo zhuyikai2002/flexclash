@@ -99,6 +99,9 @@ fn install_window_close_hook<R: Runtime>(app: &AppHandle<R>) {
                 if let Some(w) = app_handle.get_webview_window("main") {
                     let _ = w.hide();
                 }
+                // Hidden window = no consumer for traffic logs / live rates.
+                // The proxy service, kernel, TUN and sampler stay up.
+                crate::core::renderer_gate::set_visible(false);
                 return;
             }
 

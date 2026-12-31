@@ -4,6 +4,7 @@ pub mod geodata;
 pub mod history;
 pub mod kernel;
 pub mod mihomo;
+pub mod performance;
 pub mod profile;
 pub mod proxy;
 pub mod reset;

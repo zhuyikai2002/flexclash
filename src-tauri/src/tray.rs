@@ -509,10 +509,14 @@ fn toggle_window_visibility(app: &AppHandle<Wry>) {
     if let Some(win) = app.get_webview_window("main") {
         if win.is_visible().unwrap_or(false) {
             let _ = win.hide();
+            // Stop paying for UI-only events while nobody is looking. The
+            // kernel, proxy, TUN and the history sampler keep running.
+            crate::core::renderer_gate::set_visible(false);
         } else {
             let _ = win.show();
             let _ = win.set_focus();
             let _ = win.unminimize();
+            crate::core::renderer_gate::set_visible(true);
         }
     }
 }

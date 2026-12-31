@@ -51,6 +51,24 @@ let _seq = 0
 /** `kind:host` → last toast timestamp (module-scoped, not reactive). */
 const _lastToastAt = new Map<string, number>()
 
+/**
+ * How many keys the throttle map may hold before expired ones are swept.
+ *
+ * The map used to grow for the life of the process: one entry per distinct
+ * `kind:host`, so a long run pointed at a large pool of failing hosts — DNS
+ * churn, a captive portal rotating names — accumulated keys that could never
+ * be read again, because their window had long expired. Anything older than
+ * `THROTTLE_MS` carries no information, so it is dropped.
+ */
+const THROTTLE_SWEEP_AT = 64
+
+/** Delete entries whose throttle window has already elapsed. */
+function sweepExpired(key: Map<string, number>, now: number): void {
+  for (const [k, at] of key) {
+    if (now - at >= THROTTLE_MS) key.delete(k)
+  }
+}
+
 /** The subset of anomalies that deserve an immediate toast. */
 function isFatal(a: LogAnomaly): boolean {
   return a.kind === 'dns_resolve_failed' || a.kind === 'tls_error'
@@ -130,6 +148,7 @@ export const useAnomaliesStore = defineStore('anomalies', {
 
       const key = `${a.kind}:${hostOf(a)}`
       const now = Date.now()
+      if (_lastToastAt.size >= THROTTLE_SWEEP_AT) sweepExpired(_lastToastAt, now)
       const last = _lastToastAt.get(key) ?? 0
       if (now - last < THROTTLE_MS) return
 
@@ -146,6 +165,10 @@ export const useAnomaliesStore = defineStore('anomalies', {
      */
     clear(): void {
       this.records = []
+      // Expired windows are already meaningless; keeping them past a "clear"
+      // is pure residue. Still-live windows survive on purpose, so clearing
+      // during a burst does not re-toast the same failure.
+      sweepExpired(_lastToastAt, Date.now())
     },
 
     /** Tear down the event subscriptions. */
@@ -154,6 +177,7 @@ export const useAnomaliesStore = defineStore('anomalies', {
       _unlisten = null
       _unlistenCleanup?.()
       _unlistenCleanup = null
+      _lastToastAt.clear()
     },
   },
 })

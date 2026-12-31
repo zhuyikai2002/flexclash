@@ -111,21 +111,6 @@ export function projectConnection(c: Connection | ConnectionInfo): ConnectionRow
   }
 }
 
-/** Compute a cheap content hash used to skip identical frames. */
-export function hashConnections(rows: ConnectionRow[]): string {
-  if (rows.length === 0) return '0:0:0'
-  // Count + totals + max-id (cheap stable signature, not cryptographic).
-  let totalUp = 0
-  let totalDown = 0
-  let maxId = ''
-  for (const r of rows) {
-    totalUp += r.upload
-    totalDown += r.download
-    if (r.id > maxId) maxId = r.id
-  }
-  return `${rows.length}:${totalUp}:${totalDown}:${maxId}`
-}
-
 /** Derive per-row speed by diffing against the previous frame. */
 export function deriveSpeeds(
   current: ConnectionRow[],

@@ -90,6 +90,12 @@ const tunStack = ref<'mixed' | 'gvisor'>('mixed')
  *  is what actually decides, so a renderer-only value would leave this switch
  *  looking selected while doing nothing. */
 const closeBehavior = ref<CloseBehavior>(readCloseBehavior())
+/** Low-performance mode: persisted in the settings store, applied to the CSS
+ *  root and to the native window material by that store. */
+async function togglePerformanceMode() {
+  await settings.setPerformanceMode(!settings.performanceMode)
+}
+
 function setCloseBehavior(v: CloseBehavior) {
   closeBehavior.value = v
   if (typeof localStorage !== 'undefined') localStorage.setItem(CLOSE_BEHAVIOR_KEY, v)
@@ -683,6 +689,41 @@ onUnmounted(() => {
             </p>
           </button>
         </div>
+      </div>
+
+      <!-- Low-performance rendering (old iGPU / Surface-class hardware) -->
+      <div class="rounded-xl border border-white/5 bg-white/[0.03] p-4 space-y-2">
+        <div class="flex items-start justify-between gap-4">
+          <div>
+            <div class="text-[10px] uppercase tracking-wider text-zinc-500 font-semibold flex items-center gap-1.5">
+              <Cpu class="w-3 h-3" />
+              {{ t('settings.general.performance_mode') }}
+            </div>
+            <p class="text-[11px] text-zinc-500 leading-relaxed mt-1">
+              {{ t('settings.general.performance_mode_desc') }}
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            :aria-checked="settings.performanceMode"
+            @click="togglePerformanceMode"
+            :class="[
+              'relative inline-flex h-6 w-11 flex-shrink-0 items-center rounded-full transition-colors',
+              settings.performanceMode ? 'bg-emerald-500/80' : 'bg-white/10'
+            ]"
+          >
+            <span
+              :class="[
+                'inline-block h-4 w-4 transform rounded-full bg-white transition-transform',
+                settings.performanceMode ? 'translate-x-6' : 'translate-x-1'
+              ]"
+            />
+          </button>
+        </div>
+        <p class="text-[10px] text-zinc-600">
+          {{ t('settings.general.performance_mode_hint') }}
+        </p>
       </div>
 
       <!-- Route cleanup -->

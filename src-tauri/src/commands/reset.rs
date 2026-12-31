@@ -46,7 +46,7 @@
 use std::path::Path;
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Runtime, State};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
 use crate::config::profile::ProfileStorage;
 use crate::core::sidecar::{self, SidecarHandle, EXPECTED_CONTROLLER_PORT};
@@ -149,7 +149,24 @@ pub async fn reset_application<R: Runtime>(
         }
     }
 
-    // ----- 3. Stop the mihomo sidecar (best effort) ----------------------
+    // ----- 3. Stop the history sampler, then the mihomo sidecar ----------
+    //
+    // The sampler owns the SQLite file this command deletes in step 4d. It
+    // used to be spawned fire-and-forget, so the wipe raced a sample insert
+    // that was already inside `HistoryDb` (and on Windows the still-open
+    // handle could make the delete itself fail). Cancel it, then wait for the
+    // loop to actually leave — bounded, because the loop polls its flag inside
+    // its own sleep.
+    if let Some(state) = app.try_state::<crate::store::sampler::SamplerHandle>() {
+        let sampler = state.inner().clone();
+        if !sampler
+            .cancel_and_wait(std::time::Duration::from_secs(6))
+            .await
+        {
+            eprintln!("[reset] history sampler did not stop within 6s; wiping anyway");
+        }
+    }
+
     if report.kernel_was_running {
         if let Err(e) = sidecar::stop(handle.inner().clone()) {
             eprintln!("[reset] sidecar.stop failed: {e}");
@@ -209,7 +226,17 @@ pub async fn reset_application<R: Runtime>(
     // 4c. Kernel logs. The previous filter only matched `mihomo*`, which
     //     missed `runtime.log` — the file the app itself appends every
     //     kernel/init line to (see `SidecarHandle::push_log`).
+    //
+    //     Close our own cached handle first: Windows refuses to unlink a file
+    //     that another handle still has open, and `push_log` keeps
+    //     `runtime.log` open for the life of the process.
+    if let Some(state) = app.try_state::<SidecarHandle>() {
+        state.close_log_file();
+    }
     let mut removed_log_bytes: u64 = 0;
+    // The rotated generation does not end in `.log`, so the sweep below would
+    // skip it and leave the largest file behind.
+    removed_log_bytes += remove_file_if_present(&work_dir.join("runtime.log.old"));
     if let Ok(rd) = std::fs::read_dir(&work_dir) {
         for entry in rd.flatten() {
             let path = entry.path();

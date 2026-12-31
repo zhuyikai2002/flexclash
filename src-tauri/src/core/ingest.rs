@@ -71,6 +71,7 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
 use crate::config::profile::RESERVED_CONTROLLER;
 use crate::core::kernel_events::{KernelLogLevel, LogBatch, LogPayload, TrafficPayload};
+use crate::core::renderer_gate;
 use crate::core::sidecar::{self, KernelState, SidecarHandle};
 use crate::events;
 
@@ -251,8 +252,14 @@ async fn traffic_session<R: Runtime>(app: AppHandle<R>, mut ws: WsStream) {
                 if last_seen.elapsed() > TRAFFIC_IDLE_TIMEOUT {
                     break;
                 }
-                if let Some(sample) = latest.take() {
-                    let _ = sample.emit(&app);
+                // Only the renderer consumes this. While the window is hidden
+                // to the tray the sample is *dropped instead of taken*: the
+                // next push overwrites `latest`, so nothing accumulates and
+                // the first tick after the window is shown again is fresh.
+                if renderer_gate::active() {
+                    if let Some(sample) = latest.take() {
+                        let _ = sample.emit(&app);
+                    }
                 }
             }
         }
@@ -268,6 +275,10 @@ async fn traffic_session<R: Runtime>(app: AppHandle<R>, mut ws: WsStream) {
 async fn logs_session<R: Runtime>(app: AppHandle<R>, mut ws: WsStream) {
     let mut buffer: VecDeque<LogPayload> = VecDeque::new();
     let mut pending_pong: Option<Message> = None;
+    // Lines evicted by the 4096-line cap since the last flush. Reported on
+    // stderr only — a diagnostic must never ride the same channel whose
+    // storm it is describing.
+    let mut overflowed: u64 = 0;
 
     let mut ticker = tokio::time::interval(LOGS_FLUSH);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -308,6 +319,7 @@ async fn logs_session<R: Runtime>(app: AppHandle<R>, mut ws: WsStream) {
                             // braces.
                             if buffer.len() >= LOG_BUFFER_CAP {
                                 buffer.pop_front();
+                                overflowed = overflowed.saturating_add(1);
                             }
                             buffer.push_back(entry);
                         }
@@ -316,8 +328,26 @@ async fn logs_session<R: Runtime>(app: AppHandle<R>, mut ws: WsStream) {
                 Some(Err(_)) | None => break,
             },
             _ = ticker.tick() => {
-                if !buffer.is_empty() {
-                    let _ = LogBatch(buffer.drain(..).collect()).emit(&app);
+                if overflowed > 0 {
+                    // The cap is a belt for a pathological storm (the kernel is
+                    // the only writer), so this is rare enough to be worth a
+                    // line: a silently truncated kernel log is exactly what
+                    // makes a crash undiagnosable.
+                    eprintln!(
+                        "[ingest] dropped {overflowed} log line(s): buffer cap {LOG_BUFFER_CAP} reached"
+                    );
+                    overflowed = 0;
+                }
+                if renderer_gate::active() {
+                    if !buffer.is_empty() {
+                        let _ = LogBatch(buffer.drain(..).collect()).emit(&app);
+                    }
+                } else {
+                    // Hidden renderer: `runtime.log` is the durable copy, so
+                    // the UI batch is discarded rather than queued — otherwise
+                    // showing the window would replay a 4096-line burst at
+                    // once, which is the exact stall this gate exists to avoid.
+                    buffer.clear();
                 }
             }
         }
@@ -328,8 +358,8 @@ async fn logs_session<R: Runtime>(app: AppHandle<R>, mut ws: WsStream) {
     }
 
     // Flush the tail so the final <500 ms of logs are not lost when the
-    // session ends.
-    if !buffer.is_empty() {
+    // session ends — but only to a renderer that is actually on screen.
+    if !buffer.is_empty() && renderer_gate::active() {
         let _ = LogBatch(buffer.drain(..).collect()).emit(&app);
     }
 }

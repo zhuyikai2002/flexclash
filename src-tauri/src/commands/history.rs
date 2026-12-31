@@ -7,7 +7,7 @@
 
 use tauri::State;
 
-use crate::error::Result;
+use crate::error::{AppError, Result};
 use crate::store::queries::{HistoryDb, TrafficHistory};
 
 /// Fetch a pre-aggregated traffic history for one of the three ranges.
@@ -15,8 +15,18 @@ use crate::store::queries::{HistoryDb, TrafficHistory};
 /// line even when the kernel was off for part of the window.
 #[tauri::command]
 #[specta::specta]
-pub fn get_traffic_history(db: State<'_, HistoryDb>, range: String) -> Result<TrafficHistory> {
-    db.query_history(&range)
+pub async fn get_traffic_history(
+    db: State<'_, HistoryDb>,
+    range: String,
+) -> Result<TrafficHistory> {
+    // `query_history` is a synchronous SQLite aggregation over up to ~518k
+    // rows behind a mutex. Running it inline would block a tokio worker (and
+    // with it the kernel ingest that shares the runtime); one `spawn_blocking`
+    // move keeps the await points honest without changing the result.
+    let store = db.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || store.query_history(&range))
+        .await
+        .map_err(|e| AppError::Other(format!("history query task: {e}")))?
 }
 
 /// Diagnostic: absolute path of the SQLite file. Used by the
@@ -31,6 +41,9 @@ pub fn get_history_db_path(db: State<'_, HistoryDb>) -> String {
 /// history view to show "currently buffering N rows".
 #[tauri::command]
 #[specta::specta]
-pub fn get_history_sample_count(db: State<'_, HistoryDb>) -> Result<i64> {
-    db.count()
+pub async fn get_history_sample_count(db: State<'_, HistoryDb>) -> Result<i64> {
+    let store = db.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || store.count())
+        .await
+        .map_err(|e| AppError::Other(format!("history count task: {e}")))?
 }

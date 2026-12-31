@@ -73,7 +73,16 @@ useKernelDataPump({
     store.markStale()
     proxies.markStale()
   },
-  onKernelUp: () => store.forceRefresh(),
+  // A recovered kernel is not by itself a reason to fetch: if this tab is
+  // behind another one, the window is in the tray, or the user paused polling,
+  // the pump will start the timer (and its immediate first poll) on the next
+  // gate change anyway. Fetching here as well doubled the request on every
+  // recovery and did so while hidden.
+  onKernelUp: () => {
+    const visible = typeof document === 'undefined' || document.visibilityState === 'visible'
+    if (!props.active || !visible || store.isPaused) return
+    void store.forceRefresh()
+  },
 })
 
 const scrollEl = ref<HTMLElement | null>(null)

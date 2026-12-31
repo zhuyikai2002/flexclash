@@ -7,6 +7,13 @@
 //! Aggregation: SQLite-side `SUM` grouped by integer bucket to avoid
 //! shipping 500k raw rows to the frontend. Bucket sizes are chosen so
 //! the chart always has 28-60 points regardless of range.
+//!
+//! THREADING CONTRACT: every method here blocks on a synchronous
+//! `Mutex<Connection>`. They are therefore called from
+//! `tauri::async_runtime::spawn_blocking` (sampler insert/prune, the
+//! `get_traffic_history` / `get_history_sample_count` commands) — never
+//! inline on an async task, where a slow disk or a long aggregation would
+//! hold one of tokio's worker threads.
 
 use std::path::Path;
 use std::sync::Mutex;

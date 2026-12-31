@@ -541,13 +541,14 @@ pub(crate) async fn reload_via_controller(file_path: &str) -> Result<(), String>
         profile_ops::RESERVED_CONTROLLER
     );
     let body = serde_json::json!({ "path": file_path }).to_string();
-    let client = reqwest::Client::builder()
-        // Local controller call: bypass any system / environment proxy.
-        .no_proxy()
+    // Shared controller client (no proxy, pooled): this runs on every profile
+    // activation, so a per-call builder paid a fresh loopback handshake each
+    // time. The 8 s budget is this call's own — a `PUT /configs` makes the
+    // kernel re-read the whole file.
+    let mut request = crate::core::controller_client::client()
+        .put(&url)
         .timeout(Duration::from_secs(8))
-        .build()
-        .map_err(|e| format!("build http client: {e}"))?;
-    let mut request = client.put(&url).header("Content-Type", "application/json");
+        .header("Content-Type", "application/json");
     if let Some(auth) = crate::core::controller_auth::bearer() {
         request = request.header("Authorization", auth);
     }

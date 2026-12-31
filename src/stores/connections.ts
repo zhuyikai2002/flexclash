@@ -21,9 +21,9 @@ import {
   filterByHost,
   filterByProxy,
   filterByRule,
-  hashConnections,
   projectConnection,
 } from '@/services/connections'
+import { ConnectionFrameGate, hashConnections } from '@/utils/connectionFrame'
 import type { ConnectionRow } from '@/types/clash'
 import type { KillReport } from '@/bindings'
 import { useNoticesStore } from '@/stores/notices'
@@ -36,6 +36,23 @@ import { useNoticesStore } from '@/stores/notices'
  * is rebuilt only on a full frame or after removals.
  */
 const rowIndex = new Map<string, number>()
+
+/**
+ * Single in-flight frame. Concurrent callers — the pump's tick and a manual
+ * refresh — share one request instead of stacking two `/connections` round
+ * trips that can then resolve out of order.
+ *
+ * Module-scoped on purpose: a promise is a scheduling detail, and putting it
+ * in reactive state would make Vue proxy it.
+ */
+let inflightFrame: Promise<void> | null = null
+
+/**
+ * Request ids for that single-flight slot. A response whose id has been
+ * superseded (a forced refresh started after it) is dropped instead of
+ * painted over the fresher frame.
+ */
+const frameGate = new ConnectionFrameGate()
 
 export type PollIntervalMs = 1000 | 2000 | 5000
 
@@ -131,10 +148,29 @@ export const useConnectionsStore = defineStore('connections', {
     /** Pull one frame: patch the changed rows, or replace everything on a
      *  full frame. Rust does the diffing (see `core::connections`). */
     async refresh(): Promise<void> {
-      if (this.busy) return
+      // Single-flight: a second caller joins the request already running. This
+      // replaces the old `busy`-only guard, under which a manual refresh could
+      // overlap a timer tick and the slower response would win.
+      if (inflightFrame) return inflightFrame
+      const frame = this.fetchFrame(frameGate.begin())
+      inflightFrame = frame
+      return frame
+    },
+
+    /**
+     * One `/connections` frame.
+     *
+     * `seq` is the gate id `refresh` took before starting. A response that was
+     * superseded while awaiting is dropped instead of painted over a fresher
+     * frame, and the shared slots are only cleared while this is still the
+     * newest request.
+     */
+    async fetchFrame(seq: number): Promise<void> {
       this.busy = true
       try {
         const delta = await fetchConnectionsDelta(this.seq)
+        // Superseded while awaiting: a newer request owns the state now.
+        if (!frameGate.accepts(seq)) return
         const now = Date.now()
         const dt = this.lastSnapshotAt ? now - this.lastSnapshotAt : 0
         this.lastSnapshotAt = now
@@ -205,14 +241,26 @@ export const useConnectionsStore = defineStore('connections', {
         this.initialised = true
         this.stale = false
       } catch (e) {
-        useNoticesStore().raiseError('connections', e)
+        if (frameGate.accepts(seq)) useNoticesStore().raiseError('connections', e)
       } finally {
-        this.busy = false
+        if (frameGate.accepts(seq)) {
+          this.busy = false
+          inflightFrame = null
+        }
       }
     },
 
-    /** Force a refresh ignoring the busy guard. */
+    /**
+     * Fetch now, superseding anything in flight.
+     *
+     * Deliberately does *not* clear `busy` and reuse the running request: after
+     * a DELETE the caller needs a frame that includes that deletion, and the
+     * in-flight one was issued before it. The superseded request keeps running
+     * to completion but its payload is discarded by the gate.
+     */
     async forceRefresh(): Promise<void> {
+      frameGate.supersede()
+      inflightFrame = null
       this.busy = false
       await this.refresh()
     },
@@ -297,6 +345,11 @@ export const useConnectionsStore = defineStore('connections', {
 
     /** Wipe in-memory counters. Call when leaving the tab. */
     reset(): void {
+      // Drop any frame still in flight: its payload describes connections
+      // from before the reset and must not repopulate the table.
+      frameGate.supersede()
+      inflightFrame = null
+      this.busy = false
       this.rows = []
       rowIndex.clear()
       this.previousCounters.clear()

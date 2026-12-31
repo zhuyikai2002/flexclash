@@ -239,6 +239,17 @@ pub fn release_on_exit<R: Runtime>(app: &AppHandle<R>) {
         eprintln!("[selfheal] elevated kernel stop reported: {e}");
     }
 
+    // Stop writing history before anything below removes files. Bounded: the
+    // sampler polls its cancel flag inside its own sleep, so this normally
+    // returns in well under a second; the timeout only guarantees we do not
+    // hang the exit path on a wedged SQLite call.
+    if let Some(state) = app.try_state::<crate::store::sampler::SamplerHandle>() {
+        let sampler = state.inner().clone();
+        if !sampler.cancel_and_wait_blocking(std::time::Duration::from_millis(750)) {
+            eprintln!("[selfheal] history sampler did not stop within 750 ms; continuing exit");
+        }
+    }
+
     if let Some(state) = app.try_state::<SidecarHandle>() {
         let handle = state.inner().clone();
         let _ = handle.try_kill();

@@ -518,11 +518,24 @@ impl TunManager {
         // it to go away, otherwise "turn TUN off" silently leaves the
         // split-default routes pointing at a device that no longer carries
         // traffic — i.e. the machine goes offline.
+        //
+        // A port that never frees means the sweep below is a guaranteed no-op
+        // (it bails out when the controller answers), so the transition CANNOT
+        // be reported as `Off`: that would claim a clean teardown while the
+        // routes still point at a dead adapter, and it would let the regular
+        // sidecar start into a port fight. Stay `Failed` — the state the UI
+        // renders as retryable — and let the user toggle again once whatever
+        // still answers is gone.
         if !crate::core::selfheal::wait_controller_released(std::time::Duration::from_secs(2)) {
-            lifecycle_log(
-                app,
-                "Controller port still answered after the kernel exited; route sweep may be skipped",
-            );
+            let msg = "controller port still answered after the kernel exited; \
+                       residual TUN routes were not swept — stop whatever is still \
+                       serving 9091 and try again"
+                .to_string();
+            lifecycle_log(app, &format!("Disable aborted: {msg}"));
+            let post = route_guard::sweep_residual_routes();
+            self.record_sweep(post);
+            self.set_state(TunState::Failed, Some(msg.clone()));
+            return Err(AppError::Tun(msg));
         }
 
         // 2. Strip the tun block. `advanced` is irrelevant here:
@@ -538,7 +551,19 @@ impl TunManager {
             "Swept the tun block from config; sweeping residual routes…",
         );
         let post = route_guard::sweep_residual_routes();
+        let sweep_ok = post.ok;
+        let sweep_message = post.message.clone();
         self.record_sweep(post);
+        if !sweep_ok {
+            // Windows only: `netsh` / `route` failed, so some artefact may
+            // still be in place. Publishing `Off` here would both hide that
+            // fact and restart the regular sidecar while a residual default
+            // route can blackhole traffic. Keep the retryable failure state.
+            let msg = format!("residual route sweep failed: {sweep_message}");
+            lifecycle_log(app, &format!("Disable aborted: {msg}"));
+            self.set_state(TunState::Failed, Some(msg.clone()));
+            return Err(AppError::Tun(msg));
+        }
 
         // 4. On Linux the elevated TUN kernel replaced the regular sidecar
         //    (which `stop_elevated_mihomo` reaped together with every other

@@ -55,14 +55,11 @@ async fn mihomo_request(
     body: Option<Value>,
     timeout_ms: u64,
 ) -> Result<Value, AppError> {
-    let client = reqwest::Client::builder()
-        // Local controller calls must never be routed through a system /
-        // environment proxy, or loopback requests get forwarded to the
-        // proxy port and fail with a connect error.
-        .no_proxy()
-        .timeout(std::time::Duration::from_millis(timeout_ms))
-        .build()
-        .map_err(|e| AppError::Mihomo(format!("build http client: {e}")))?;
+    // Shared, no-proxy controller client. Building one per request also built
+    // a fresh connection pool per request, so every UI call paid a new TCP
+    // handshake against 127.0.0.1:9091.
+    let client = crate::core::controller_client::client();
+    let timeout = std::time::Duration::from_millis(timeout_ms);
 
     let url = format!("{}{}", base_url(), path);
 
@@ -74,7 +71,7 @@ async fn mihomo_request(
 
     let mut attempt = 0u32;
     let resp = loop {
-        let mut req = client.request(method.clone(), &url);
+        let mut req = client.request(method.clone(), &url).timeout(timeout);
         if let Some(auth) = crate::core::controller_auth::bearer() {
             req = req.header("Authorization", auth);
         }

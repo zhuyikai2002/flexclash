@@ -34,6 +34,7 @@
 // ============================================================================
 
 import { computed, onUnmounted, ref, watch, type ComputedRef } from 'vue'
+import { planSlot } from '@/composables/pumpPlan'
 import { useKernelStore } from '@/stores/kernel'
 
 export interface PumpTask {
@@ -99,6 +100,17 @@ export function useKernelDataPump(opts: UseKernelDataPumpOptions) {
     opts.tasks.map((t) => (t.enabled ? t.enabled() : true)),
   )
 
+  /**
+   * Requested cadence per task, also tracked by `watch`.
+   *
+   * This is what makes a 1s/2s/5s switch take effect immediately: without it
+   * the interval was only read when a slot started, so changing the setting
+   * did nothing until the tab was left and reopened.
+   */
+  const intervals: ComputedRef<number[]> = computed(() =>
+    opts.tasks.map((t) => t.intervalMs()),
+  )
+
   function stopSlot(i: number): void {
     const slot = slots[i]
     if (slot && slot.timer !== null) {
@@ -114,9 +126,9 @@ export function useKernelDataPump(opts: UseKernelDataPumpOptions) {
     if (!task || !slot) return
 
     const ms = task.intervalMs()
-    // Already running at this interval: leave it alone, or every unrelated
-    // watcher tick would restart the timer and reset the phase.
-    if (slot.timer !== null && slot.interval === ms) return
+    // `planSlot` keeps the phase when the cadence is unchanged and restarts
+    // when it is not, so an unrelated watcher tick cannot reset the timer.
+    if (planSlot(slot.timer === null ? null : slot.interval, ms, true) === 'keep') return
     stopSlot(i)
 
     slot.interval = ms
@@ -150,17 +162,24 @@ export function useKernelDataPump(opts: UseKernelDataPumpOptions) {
 
     for (let i = 0; i < opts.tasks.length; i += 1) {
       const gate = gates.value[i] ?? true
-      if (up && documentVisible.value && gate) startSlot(i)
-      else stopSlot(i)
+      const task = opts.tasks[i]
+      const active = up && documentVisible.value && gate
+      const plan = planSlot(
+        slots[i]?.timer === null ? null : (slots[i]?.interval ?? null),
+        task?.intervalMs() ?? 0,
+        active,
+      )
+      if (plan === 'start') startSlot(i)
+      else if (plan === 'stop') stopSlot(i)
     }
   }
 
   watch(
-    [() => kernel.availability, documentVisible, gates],
+    [() => kernel.availability, documentVisible, gates, intervals],
     () => sync(),
-    // `gates` is a computed array: every dependency change produces a new
-    // array, so the reference check is enough. A deep traversal would only
-    // walk the booleans again.
+    // `gates` / `intervals` are computed arrays: every dependency change
+    // produces a new array, so the reference check is enough. A deep traversal
+    // would only walk the same primitives again.
     { immediate: true },
   )
 

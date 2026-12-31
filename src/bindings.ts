@@ -293,6 +293,16 @@ export const commands = {
 	 */
 	setTrayLanguage: (locale: string) => __TAURI_INVOKE<void>("set_tray_language", { locale }),
 	/**
+	 *  Enable / disable the native window material (Mica / Acrylic / Liquid Glass).
+	 *  `enabled = true` drops the material and leaves the window on the opaque
+	 *  background the renderer paints in `perf-mode`; `enabled = false` restores
+	 *  the platform's default material.
+	 *  Every failure is reported, not swallowed: a user who turned the mode on and
+	 *  still sees the desktop bleeding through has a compositor problem we should
+	 *  be able to diagnose from the log, not a silent no-op.
+	 */
+	applyPerformanceMode: (enabled: boolean) => typedError<null, AppError>(__TAURI_INVOKE("apply_performance_mode", { enabled })),
+	/**
 	 *  Cheap status read. Frontend polls this on mount + on every
 	 *  `tun://state-changed` event so the toggle always reflects the
 	 *  authoritative backend state.

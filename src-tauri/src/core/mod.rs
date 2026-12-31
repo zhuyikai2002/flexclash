@@ -1,5 +1,6 @@
 pub mod connections;
 pub mod controller_auth;
+pub mod controller_client;
 pub mod deadlink;
 pub mod elevate;
 pub mod geo_staging;
@@ -11,6 +12,7 @@ pub mod kernel_events;
 pub mod kernel_version;
 pub mod log_parse;
 pub mod proc;
+pub mod renderer_gate;
 pub mod route_guard;
 pub mod selfheal;
 pub mod shutdown;

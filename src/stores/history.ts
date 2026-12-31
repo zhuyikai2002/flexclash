@@ -36,6 +36,20 @@ interface HistoryState_ {
 
 const REFRESH_MS = 15_000
 
+/**
+ * Monotonic request id. Every `refresh`/`tick` captures the id and the range
+ * it was issued for; a response only lands if it is still the newest request
+ * *and* its range is still the active one.
+ *
+ * Two races this closes:
+ *   * `await getTrafficHistory('1h')` resolving after the user switched to 7d
+ *     wrote a 1h payload into the 7d cache (the old code read `this.range` at
+ *     both ends of the await), and
+ *   * two ticks overlapping after a slow query, where the later request could
+ *     be overwritten by the earlier one.
+ */
+let _requestSeq = 0
+
 export const useHistoryStore = defineStore('history', {
   state: (): HistoryState_ => ({
     range: '1h',
@@ -88,17 +102,19 @@ export const useHistoryStore = defineStore('history', {
     },
 
     async refresh(): Promise<void> {
-      if (this.loading) return
+      const range = this.range
+      const seq = ++_requestSeq
       this.loading = true
       useNoticesStore().clearSource('history')
       try {
-        const h = await getTrafficHistory(this.range)
-        this.cache = { ...this.cache, [this.range]: h }
+        const h = await getTrafficHistory(range)
+        if (seq !== _requestSeq) return
+        this.cache = { ...this.cache, [range]: h }
         this.lastFetchAtMs = Date.now()
       } catch (e) {
-        useNoticesStore().raiseError('history', e)
+        if (seq === _requestSeq) useNoticesStore().raiseError('history', e)
       } finally {
-        this.loading = false
+        if (seq === _requestSeq) this.loading = false
       }
     },
 
@@ -110,15 +126,24 @@ export const useHistoryStore = defineStore('history', {
       // poll regardless, so a dead controller produced a failure every 15 s
       // for something that was never going to answer.
       if (useKernelStore().availability !== 'up') return
+      // A hidden window has no chart to update; the timer keeps running but
+      // costs nothing until the window is back (the store is disposed with
+      // StatsView on tab switch, this covers tray/minimise).
+      if (typeof document !== 'undefined' && document.hidden) return
+      const range = this.range
+      const seq = ++_requestSeq
       try {
-        const h = await getTrafficHistory(this.range)
-        this.cache = { ...this.cache, [this.range]: h }
+        const h = await getTrafficHistory(range)
+        if (seq !== _requestSeq) return
+        this.cache = { ...this.cache, [range]: h }
         this.lastFetchAtMs = Date.now()
       } catch (e) {
+        if (seq !== _requestSeq) return
         // `warn`, not `error`: the cached series keeps the chart rendering,
         // so this is degraded rather than broken — and it must not toast.
         useNoticesStore().raise('history', 'warn', e instanceof Error ? e.message : String(e))
       }
+      if (seq !== _requestSeq) return
       try { this.sampleCount = await getHistorySampleCount() } catch { /* ignore */ }
     },
   },

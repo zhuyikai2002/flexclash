@@ -31,10 +31,10 @@ import { useProxyStore } from '@/stores/proxy'
 import { useDesktopStore } from '@/stores/desktop'
 import { useConnectionsStore } from '@/stores/connections'
 import { useTunStore } from '@/stores/tun'
-import { useHistoryStore } from '@/stores/history'
 import { useAppStateStore } from '@/stores/appstate'
 import { useUpdaterStore } from '@/stores/updater'
 import { useAnomaliesStore } from '@/stores/anomalies'
+import { useSettingsStore } from '@/stores/settings'
 import { events, type AppStateSnapshot } from '@/bindings'
 import { getLocale } from '@/i18n'
 import {
@@ -68,8 +68,8 @@ const sysproxy = useProxyStore()
 const desktop = useDesktopStore()
 const conns = useConnectionsStore()
 const tun = useTunStore()
-const history = useHistoryStore()
 const appstate = useAppStateStore()
+const settings = useSettingsStore()
 const updater = useUpdaterStore()
 const anomalies = useAnomaliesStore()
 
@@ -84,6 +84,12 @@ function openConnections() {
 }
 
 onMounted(async () => {
+  // Cold-start replay of the low-performance preference. Synchronous part (the
+  // CSS class) lands before the first paint this app controls; the native
+  // material is dropped over IPC in parallel. Defaults to off, i.e. the
+  // unchanged look for everyone who never touched the switch.
+  settings.applyPerformanceModeAtBoot()
+
   await kernel.init()
   void kernel.ensureRunning()
 
@@ -111,7 +117,9 @@ onMounted(async () => {
   unlistenTun = await safeListen('tun://state-changed', (e) => {
     tun.onStateChanged(e.payload as Parameters<typeof tun.onStateChanged>[0])
   })
-  void history.init()
+  // Traffic history is NOT started here: it is polled only while the Stats tab
+  // is mounted (StatsView), so a background dashboard costs no history IPC.
+  //
   // Subscribe to the typed anomaly stream (DNS / TLS / dial failures) so fatal
   // ones can surface as toasts and all of them land in the diagnostics ring.
   anomalies.init()
@@ -131,7 +139,6 @@ onMounted(async () => {
 onUnmounted(() => {
   if (unlistenTun) unlistenTun()
   appstate.release()
-  history.dispose()
   anomalies.dispose()
   kernel.dispose()
 })
