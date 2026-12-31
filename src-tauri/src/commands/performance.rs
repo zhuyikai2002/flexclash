@@ -21,7 +21,7 @@
 // renderer's localStorage and is re-applied on every launch.
 // ============================================================================
 
-use tauri::{AppHandle, Manager, Runtime};
+use tauri::{AppHandle, Manager};
 
 use crate::error::{AppError, Result};
 
@@ -34,7 +34,12 @@ use crate::error::{AppError, Result};
 /// be able to diagnose from the log, not a silent no-op.
 #[tauri::command]
 #[specta::specta]
-pub fn apply_performance_mode<R: Runtime>(app: AppHandle<R>, enabled: bool) -> Result<()> {
+pub fn apply_performance_mode(app: AppHandle, enabled: bool) -> Result<()> {
+    // Kept non-generic on purpose: the window-material helpers take a concrete
+    // `WebviewWindow` (the `Wry` runtime), so an `R: Runtime` parameter here
+    // would only fail to type-check on the platforms that call them. This note
+    // is in the body, not the doc comment, because specta copies the doc into
+    // the generated `src/bindings.ts`.
     let window = app
         .get_webview_window("main")
         .ok_or_else(|| AppError::Path("no window labelled \"main\"".into()))?;

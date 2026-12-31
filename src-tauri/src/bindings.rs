@@ -141,7 +141,9 @@ pub fn builder() -> Builder<tauri::Wry> {
             // Drops/restores the native window material (Mica / Acrylic /
             // Liquid Glass). Purely a compositor switch: no kernel, TUN or
             // proxy behaviour changes with it.
-            crate::commands::performance::apply_performance_mode::<tauri::Wry>,
+            // Non-generic command (the window material API needs the concrete
+            // `Wry` window type), so unlike its neighbours it takes no turbofish.
+            crate::commands::performance::apply_performance_mode,
             // -- TUN -------------------------------------------------------
             crate::commands::tun::get_tun_state::<tauri::Wry>,
             crate::commands::tun::enable_tun::<tauri::Wry>,
