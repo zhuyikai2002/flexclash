@@ -136,7 +136,10 @@ fn compose_endpoints(env: Option<&str>, configured: &[String]) -> Vec<url::Url> 
 /// indefinitely. Querying one endpoint per call and falling through on
 /// `Ok(None)` gives the semantics we want: a "no update" from the mirror is not
 /// final until GitHub agrees.
-async fn check_any_endpoint(app: &AppHandle, source: Option<&str>) -> Result<Option<Update>, String> {
+async fn check_any_endpoint(
+    app: &AppHandle,
+    source: Option<&str>,
+) -> Result<Option<Update>, String> {
     let endpoints = endpoints_for(app, source);
     let mut errors: Vec<String> = Vec::new();
 
@@ -264,7 +267,10 @@ pub struct PendingUpdate(pub Mutex<Option<(Update, Vec<u8>)>>);
 /// readable errors — never panics, never crashes the renderer.
 #[tauri::command]
 #[specta::specta]
-pub async fn check_update(app: AppHandle, source: Option<String>) -> Result<Option<UpdateInfo>, String> {
+pub async fn check_update(
+    app: AppHandle,
+    source: Option<String>,
+) -> Result<Option<UpdateInfo>, String> {
     match check_any_endpoint(&app, source.as_deref()).await {
         Ok(Some(u)) => Ok(Some(UpdateInfo {
             version: u.version,
